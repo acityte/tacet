@@ -10,12 +10,13 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, SetProcessDpiAwarenessContext,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_NOREPEAT, RegisterHotKey, VK_P};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, IDC_ARROW,
-    LoadCursorW, MA_NOACTIVATE, MSG, PostQuitMessage, RegisterClassW, SPI_GETWORKAREA,
-    SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, ShowWindow, SystemParametersInfoW,
-    WM_DESTROY, WM_MOUSEACTIVATE, WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    IsWindowVisible, LoadCursorW, MA_NOACTIVATE, MSG, PostQuitMessage, RegisterClassW,
+    SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, ShowWindow,
+    SystemParametersInfoW, WM_DESTROY, WM_HOTKEY, WM_MOUSEACTIVATE, WM_RBUTTONUP, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{Result, w};
 
@@ -26,6 +27,8 @@ const MARGIN: i32 = 16;
 
 // COLORREF is 0x00BBGGRR.
 const BACKGROUND: COLORREF = COLORREF(0x0018_1614);
+
+const HOTKEY_TOGGLE: i32 = 1;
 
 fn main() -> Result<()> {
     unsafe {
@@ -81,6 +84,14 @@ fn main() -> Result<()> {
             size_of_val(&corners) as u32,
         );
 
+        // Alt+P shows or hides the overlay. Fixed until hotkeys are rebindable.
+        RegisterHotKey(
+            Some(window),
+            HOTKEY_TOGGLE,
+            MOD_ALT | MOD_NOREPEAT,
+            VK_P.0.into(),
+        )?;
+
         let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
 
         let mut message = MSG::default();
@@ -100,6 +111,17 @@ unsafe extern "system" fn window_proc(
     match message {
         // A click must not take focus from the game.
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_HOTKEY if wparam.0 == HOTKEY_TOGGLE as usize => {
+            unsafe {
+                let command = if IsWindowVisible(window).as_bool() {
+                    SW_HIDE
+                } else {
+                    SW_SHOWNOACTIVATE
+                };
+                let _ = ShowWindow(window, command);
+            }
+            LRESULT(0)
+        }
         // Temporary way to quit until there is a tray icon or a close button.
         WM_RBUTTONUP => {
             let _ = unsafe { DestroyWindow(window) };
