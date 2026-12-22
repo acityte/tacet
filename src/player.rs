@@ -17,6 +17,7 @@ use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows::core::Result;
 
+use crate::cover::Cover;
 use crate::volume;
 
 /// Sent to the window when the state has changed.
@@ -28,6 +29,7 @@ pub const SECOND: i64 = 10_000_000;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Command {
     Refresh,
+    SongChanged,
     SessionsChanged,
     PlayPause,
     Next,
@@ -59,6 +61,7 @@ pub struct State {
     pub shuffle: bool,
     pub repeat: Repeat,
     pub volume: Option<f32>,
+    pub cover: Option<Arc<Cover>>,
     pub duration: i64,
     position: i64,
     /// When Spotify reported `position`.
@@ -104,6 +107,7 @@ impl Player {
             commands: commands.clone(),
             state: Arc::clone(&state),
             session: None,
+            cover: None,
         };
         thread::spawn(move || worker.run(receiver));
         Self { commands, state }
@@ -123,6 +127,7 @@ struct Worker {
     commands: Sender<Command>,
     state: Arc<Mutex<State>>,
     session: Option<Subscription>,
+    cover: Option<Arc<Cover>>,
 }
 
 impl Worker {
@@ -146,11 +151,17 @@ impl Worker {
                 if replaced {
                     continue;
                 }
-                if *command == Command::SessionsChanged {
-                    self.find_session(&manager);
-                } else {
-                    let _ = self.execute(*command);
+                match command {
+                    Command::SessionsChanged => self.find_session(&manager),
+                    // One new song sends this several times. The art is read once, below.
+                    Command::SongChanged => {}
+                    _ => {
+                        let _ = self.execute(*command);
+                    }
                 }
+            }
+            if burst.contains(&Command::SongChanged) {
+                self.load_cover();
             }
             self.publish();
         }
@@ -159,6 +170,15 @@ impl Worker {
     fn find_session(&mut self, manager: &SessionManager) {
         self.session = spotify_session(manager)
             .and_then(|session| Subscription::new(session, &self.commands).ok());
+        self.load_cover();
+    }
+
+    fn load_cover(&mut self) {
+        self.cover = self
+            .session
+            .as_ref()
+            .and_then(|subscription| read_cover(&subscription.session).ok())
+            .map(Arc::new);
     }
 
     fn execute(&self, command: Command) -> Result<()> {
@@ -204,6 +224,7 @@ impl Worker {
             .and_then(|subscription| read(&subscription.session).ok())
             .unwrap_or_default();
         state.volume = volume::get();
+        state.cover = self.cover.clone();
         *self.state.lock().unwrap() = state;
         let window = HWND(self.window as *mut _);
         let _ = unsafe { PostMessageW(Some(window), WM_PLAYER_CHANGED, WPARAM(0), LPARAM(0)) };
@@ -244,10 +265,16 @@ fn read(session: &Session) -> Result<State> {
             _ => Repeat::Off,
         },
         volume: None,
+        cover: None,
         duration: timeline.EndTime()?.duration,
         position: timeline.Position()?.duration,
         measured_at: timeline.LastUpdatedTime()?.universal_time,
     })
+}
+
+fn read_cover(session: &Session) -> Result<Cover> {
+    let song = session.TryGetMediaPropertiesAsync()?.join()?;
+    Cover::decode(&song.Thumbnail()?.OpenReadAsync()?.join()?)
 }
 
 /// A Spotify session that asks for a refresh when something changes.
@@ -260,14 +287,18 @@ struct Subscription {
 
 impl Subscription {
     fn new(session: Session, commands: &Sender<Command>) -> Result<Self> {
-        let refresh = || {
+        let notify = |command: Command| {
             let commands = commands.clone();
             move || {
-                let _ = commands.send(Command::Refresh);
+                let _ = commands.send(command);
                 Ok(())
             }
         };
-        let (on_playback, on_song, on_timeline) = (refresh(), refresh(), refresh());
+        let (on_playback, on_song, on_timeline) = (
+            notify(Command::Refresh),
+            notify(Command::SongChanged),
+            notify(Command::Refresh),
+        );
         Ok(Self {
             playback: session
                 .PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| on_playback()))?,

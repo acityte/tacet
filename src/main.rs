@@ -1,68 +1,200 @@
 // Release builds run without a console window.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cover;
+mod glass;
+mod layout;
+mod motion;
+mod paint;
+mod panel;
+mod place;
 mod player;
 mod settings;
+mod style;
+mod tray;
 mod view;
 mod volume;
 
 use std::cell::RefCell;
+use std::f32::consts::TAU;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+    ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
-use windows::Win32::Graphics::Dwm::{
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
-};
-use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MOD_NOREPEAT, RegisterHotKey, ReleaseCapture, SetCapture,
+    MOD_NOREPEAT, RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey,
 };
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, IDC_ARROW,
-    IsWindowVisible, LoadCursorW, MA_NOACTIVATE, MB_ICONWARNING, MSG, MessageBoxW, PostQuitMessage,
-    RegisterClassW, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetTimer, ShowWindow, SystemParametersInfoW,
-    WM_CAPTURECHANGED, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
+    DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetWindowThreadProcessId, HICON,
+    HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
+    KillTimer, LoadCursorW, MA_NOACTIVATE, MB_ICONWARNING, MSG, MessageBoxW, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_HIDE, SW_SHOWNORMAL,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor, SetTimer, SetWindowPos,
+    ShowWindow, WM_APP, WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE,
+    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
-use windows::core::{HSTRING, Result, w};
+use windows::core::{HSTRING, PCWSTR, Result, w};
 
-use player::{Command, Player, WM_PLAYER_CHANGED};
-use settings::Action;
-use view::{Control, View};
+use glass::Glass;
+use layout::{Control, Kind, Layout, Options, SHAPES, Size};
+use paint::Painter;
+use panel::{Change, Info, Panel, Press as PanelPress};
+use place::{Place, Screen};
+use player::{Command, Player, SECOND, State, WM_PLAYER_CHANGED};
+use settings::{ACTIONS, Action, BARS, Settings};
+use style::{STYLES, Style};
+use tray::{Choice, WM_TRAY};
+use view::{Frame, Spot, View, real_size};
 
-/// Gap to the screen edges, in pixels at 100% display scaling.
-const MARGIN: f32 = 16.0;
+const CLASS: PCWSTR = w!("TacetOverlay");
+/// Sent by a second copy before it stops.
+const WM_OPEN_SETTINGS: u32 = WM_APP + 3;
+
 const VOLUME_STEP: f32 = 0.05;
 /// Seconds.
 const SEEK_STEP: i64 = 10;
-const CLOCK_TIMER: usize = 1;
+
+const FRAME_TIMER: usize = 1;
+/// How often the time label updates.
+const CLOCK_STEP: Duration = Duration::from_millis(500);
+const FADE_IN: Duration = Duration::from_millis(200);
+const FADE_OUT: Duration = Duration::from_millis(280);
+/// How far the overlay slides while it fades in.
+const SLIDE: f32 = 14.0;
+/// Radians per second.
+const WAVE_SPEED: f32 = 10.0;
+/// As fast as a record really turns.
+const DISC_SPEED: f32 = TAU / 1.8;
+
+/// How close to an edge or a corner the mouse has to be to resize.
+const EDGE: f32 = 6.0;
+const CORNER: f32 = 14.0;
+/// A click may move the mouse this far.
+const CLICK_SLACK: f32 = 4.0;
 
 struct App {
+    window: HWND,
+    icon: HICON,
     player: Player,
     view: View,
-    scale: f32,
-    /// Indexed by hotkey id.
-    actions: Vec<Action>,
-    /// The slider under the mouse button, and its value.
-    dragging: Option<(Control, f32)>,
+    settings: Settings,
+    /// Hotkeys that another program already has.
+    taken: [bool; ACTIONS.len()],
+    save_problem: Option<String>,
+    panel: Option<Panel>,
+    screen: Screen,
+    /// Whether Windows can blur what is behind Glass.
+    blurred: bool,
+    /// Windows sends this when the taskbar has restarted.
+    taskbar_created: u32,
+
+    /// What the held mouse button is doing.
+    press: Option<Press>,
+    kind: Kind,
+    /// Where the overlay is going. `opacity` follows it.
+    shown: bool,
+    opacity: f32,
+    /// When the pop-up goes away by itself.
+    hide_at: Option<Instant>,
+    show_volume: bool,
+    /// Title and artist, to notice a new song.
+    song: (String, String),
+    phase: f32,
+    spin: f32,
+    spot: Spot,
+    last_frame: Instant,
+    /// The last frame that drew more than the moving parts.
+    last_full_frame: Instant,
+}
+
+#[derive(Clone, Copy)]
+enum Press {
+    Slider(Control, f32),
+    Move {
+        from: (i32, i32),
+        /// Where in the overlay the mouse is, from 0 to 1.
+        grab: (f32, f32),
+        moved: bool,
+    },
+    Resize {
+        edges: Edges,
+        from: (i32, i32),
+        /// The overlay at the start.
+        area: RECT,
+    },
+}
+
+/// -1 is left or top, 1 is right or bottom, and 0 is neither.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Edges {
+    x: i32,
+    y: i32,
+}
+
+impl Edges {
+    fn at(size: Size, scale: f32, x: f32, y: f32) -> Option<Self> {
+        let side = |position: f32, length: f32, reach: f32| {
+            if position < reach {
+                -1
+            } else if position >= length - reach {
+                1
+            } else {
+                0
+            }
+        };
+        let edges = |reach| Self {
+            x: side(x, size.width, reach),
+            y: side(y, size.height, reach),
+        };
+        // Round corners are empty at the very end, so corners reach further in.
+        let corner = edges(CORNER * scale.max(1.0));
+        if corner.x != 0 && corner.y != 0 {
+            return Some(corner);
+        }
+        let edge = edges(EDGE);
+        (edge.x != 0 || edge.y != 0).then_some(edge)
+    }
+
+    fn cursor(self) -> PCWSTR {
+        match self.x * self.y {
+            1 => IDC_SIZENWSE,
+            -1 => IDC_SIZENESW,
+            _ if self.y == 0 => IDC_SIZEWE,
+            _ => IDC_SIZENS,
+        }
+    }
+}
+
+/// What the windows have to do after a frame. `App` can't do it, see `with_app`.
+struct Next {
+    visible: bool,
+    /// Whether to put the overlay back on top.
+    raise: bool,
+    /// Milliseconds.
+    timer: Option<u32>,
+    /// The blur behind it. Not used when only the moving parts were drawn.
+    glass: Option<glass::Shape>,
 }
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    static GLASS: RefCell<Option<Glass>> = const { RefCell::new(None) };
 }
 
 /// Does nothing before the app has started.
-/// Don't call window functions inside: they can call back here and panic.
+/// Don't show, hide or destroy windows inside: they can call back here and get `None`.
 fn with_app<T>(action: impl FnOnce(&mut App) -> T) -> Option<T> {
-    APP.with_borrow_mut(|app| app.as_mut().map(action))
+    APP.with(|app| Some(action(app.try_borrow_mut().ok()?.as_mut()?)))
 }
 
 fn main() -> Result<()> {
@@ -70,38 +202,61 @@ fn main() -> Result<()> {
         // Windows frees this when the program ends. A second copy sees it and stops.
         let _mutex = CreateMutexW(None, false, w!("TacetSingleInstance"))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
+            open_settings_of_first_copy();
             return Ok(());
         }
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
 
-        let dpi = GetDpiForSystem() as f32;
-        let window = create_window(dpi / 96.0)?;
-        let mut settings = settings::load();
-        let mut actions = Vec::new();
-        for (action, name, hotkey) in &settings.hotkeys {
-            let id = actions.len() as i32;
-            let modifiers = hotkey.modifiers | MOD_NOREPEAT;
-            if RegisterHotKey(Some(window), id, modifiers, hotkey.key).is_err() {
-                settings.problems.push(format!("{name} is already in use"));
-            }
-            actions.push(*action);
-        }
-        APP.set(Some(App {
+        let settings = settings::load();
+        let window = create_window()?;
+        let view = View::new(window)?;
+        let icon = tray::icon(&view.painter, 32)?;
+        let mut app = App {
+            window,
+            icon,
             player: Player::start(window),
-            view: View::new(window, dpi)?,
-            scale: dpi / 96.0,
-            actions,
-            dragging: None,
-        }));
+            view,
+            taken: [false; ACTIONS.len()],
+            save_problem: None,
+            panel: None,
+            screen: settings
+                .screen
+                .as_deref()
+                .map_or_else(Screen::main, Screen::named),
+            blurred: glass::is_available(),
+            taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
+            settings,
+            press: None,
+            kind: Kind::Popup,
+            shown: false,
+            opacity: 0.0,
+            hide_at: None,
+            show_volume: false,
+            song: Default::default(),
+            phase: 0.0,
+            spin: 0.0,
+            spot: Spot {
+                x: 0,
+                y: 0,
+                opacity: 0.0,
+            },
+            last_frame: Instant::now(),
+            last_full_frame: Instant::now(),
+        };
+        app.register_hotkeys();
+        let mut problems = std::mem::take(&mut app.settings.problems);
+        for (hotkey, taken) in app.settings.hotkeys.iter().zip(app.taken) {
+            if let (Some(hotkey), true) = (hotkey, taken) {
+                problems.push(format!("{hotkey} is already in use"));
+            }
+        }
+        APP.set(Some(app));
+        tray::add(window, icon);
 
-        let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
-        // Moves the progress bar.
-        SetTimer(Some(window), CLOCK_TIMER, 500, None);
-
-        if !settings.problems.is_empty() {
+        if !problems.is_empty() {
             let text = format!(
-                "Some hotkeys won't work:\n\n{}\n\nTo change them, edit %APPDATA%\\Tacet\\settings.txt and restart Tacet.",
-                settings.problems.join("\n")
+                "Some settings won't work:\n\n{}\n\nYou can change them in Tacet's settings.",
+                problems.join("\n")
             );
             MessageBoxW(None, &HSTRING::from(text), w!("Tacet"), MB_ICONWARNING);
         }
@@ -110,143 +265,710 @@ fn main() -> Result<()> {
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
             DispatchMessageW(&message);
         }
+        tray::remove(window);
         // Free the drawing objects now. Doing it while the thread shuts down can hang.
+        drop(GLASS.take());
         drop(APP.take());
+        let _ = DestroyIcon(icon);
     }
     Ok(())
 }
 
-unsafe fn create_window(scale: f32) -> Result<HWND> {
+unsafe fn open_settings_of_first_copy() {
+    unsafe {
+        let Ok(window) = FindWindowW(CLASS, None) else {
+            return;
+        };
+        let mut process = 0;
+        GetWindowThreadProcessId(window, Some(&mut process));
+        // Only the program the user just started may bring a window to the front.
+        let _ = AllowSetForegroundWindow(process);
+        let _ = PostMessageW(Some(window), WM_OPEN_SETTINGS, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// Starts hidden. `update` sets its size and shows it.
+unsafe fn create_window() -> Result<HWND> {
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
-        let class = w!("TacetOverlay");
         let window_class = WNDCLASSW {
             lpfnWndProc: Some(window_proc),
             hInstance: instance,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
-            lpszClassName: class,
+            lpszClassName: CLASS,
             ..Default::default()
         };
         if RegisterClassW(&window_class) == 0 {
             return Err(windows::core::Error::from_thread());
         }
-
-        // Top-right corner of the primary monitor, clear of the taskbar.
-        let mut work_area = RECT::default();
-        SystemParametersInfoW(
-            SPI_GETWORKAREA,
-            0,
-            Some((&raw mut work_area).cast()),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )?;
-        let pixels = |value: f32| (value * scale).round() as i32;
-
         // NOACTIVATE keeps focus in the game. TOOLWINDOW hides it from the taskbar and Alt+Tab.
-        let window = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-            class,
+        // LAYERED lets the game show through.
+        CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+            CLASS,
             w!("Tacet"),
             WS_POPUP,
-            work_area.right - pixels(view::WIDTH + MARGIN),
-            work_area.top + pixels(MARGIN),
-            pixels(view::WIDTH),
-            pixels(view::HEIGHT),
+            0,
+            0,
+            0,
+            0,
             None,
             None,
             Some(instance),
             None,
-        )?;
-
-        // Rounded corners exist on Windows 11 only, so a failure is fine.
-        let corners = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(
-            window,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            (&raw const corners).cast(),
-            size_of_val(&corners) as u32,
-        );
-        Ok(window)
+        )
     }
 }
 
-fn run_action(window: HWND, action: Action) {
-    let command = match action {
-        Action::ToggleOverlay => {
-            toggle_overlay(window);
+impl App {
+    fn register_hotkeys(&mut self) {
+        self.unregister_hotkeys();
+        for (id, hotkey) in self.settings.hotkeys.iter().enumerate() {
+            self.taken[id] = hotkey.is_some_and(|hotkey| {
+                let modifiers = hotkey.modifiers | MOD_NOREPEAT;
+                unsafe {
+                    RegisterHotKey(Some(self.window), id as i32, modifiers, hotkey.key).is_err()
+                }
+            });
+        }
+    }
+
+    fn unregister_hotkeys(&self) {
+        for id in 0..ACTIONS.len() {
+            let _ = unsafe { UnregisterHotKey(Some(self.window), id as i32) };
+        }
+    }
+
+    fn save(&mut self, values: &[(&str, String)]) {
+        self.save_problem = settings::save(values)
+            .err()
+            .map(|error| format!("Couldn't save: {error}"));
+    }
+
+    fn size(&self, kind: Kind) -> Size {
+        let size = match kind {
+            Kind::Popup => self.settings.popup_size,
+            Kind::Controls => self.settings.controls_size,
+        };
+        size.clamped(kind, self.settings.style)
+    }
+
+    fn set_size(&mut self, kind: Kind, size: Size) {
+        match kind {
+            Kind::Popup => self.settings.popup_size = size,
+            Kind::Controls => self.settings.controls_size = size,
+        }
+    }
+
+    fn save_size(&mut self, kind: Kind) {
+        let name = match kind {
+            Kind::Popup => "popup_size",
+            Kind::Controls => "controls_size",
+        };
+        let Size { width, height } = self.size(kind);
+        self.save(&[(name, format!("{width}x{height}"))]);
+    }
+
+    fn save_place(&mut self) {
+        let Place { x, y } = self.settings.place;
+        let screen = self.settings.screen.clone();
+        self.save(&[
+            ("position", format!("{x:.4}, {y:.4}")),
+            ("screen", screen.unwrap_or_else(|| "main".to_owned())),
+        ]);
+    }
+
+    fn layout(&self, state: &State) -> Layout {
+        let options = Options {
+            kind: self.kind,
+            style: self.settings.style,
+            bar: self.settings.bar,
+            long: state.duration >= 3600 * SECOND,
+        };
+        Layout::new(options, self.size(self.kind))
+    }
+
+    /// Whether the overlay stays until the user closes it.
+    fn stays_open(&self) -> bool {
+        self.shown && self.hide_at.is_none()
+    }
+
+    /// Shows the small overlay for a moment. Leaves the controls alone if they are open.
+    fn pop_up(&mut self) {
+        let Some(seconds) = self.settings.popup_seconds else {
+            return;
+        };
+        if self.stays_open() {
             return;
         }
-        Action::PlayPause => Command::PlayPause,
-        Action::Next => Command::Next,
-        Action::Previous => Command::Previous,
-        Action::SeekForward => Command::SeekBy(SEEK_STEP),
-        Action::SeekBack => Command::SeekBy(-SEEK_STEP),
-        Action::VolumeUp => Command::ChangeVolume(VOLUME_STEP),
-        Action::VolumeDown => Command::ChangeVolume(-VOLUME_STEP),
-        Action::Shuffle => Command::ToggleShuffle,
-        Action::Repeat => Command::CycleRepeat,
-    };
-    with_app(|app| app.player.send(command));
-}
+        // While the controls fade out, let them finish instead of changing shape.
+        if self.opacity == 0.0 {
+            self.kind = Kind::Popup;
+        }
+        self.shown = true;
+        self.hide_at = Some(Instant::now() + Duration::from_secs(seconds.into()));
+    }
 
-fn toggle_overlay(window: HWND) {
-    unsafe {
-        if IsWindowVisible(window).as_bool() {
-            let _ = ShowWindow(window, SW_HIDE);
+    fn open(&mut self, kind: Kind) {
+        self.kind = kind;
+        self.shown = true;
+        self.hide_at = None;
+        self.show_volume = false;
+        // Volume changes in the Windows mixer don't notify us, so read it again.
+        self.player.send(Command::Refresh);
+    }
+
+    fn toggle_controls(&mut self) {
+        if self.stays_open() {
+            self.shown = false;
         } else {
-            // Volume changes in the Windows mixer don't notify us, so read it again.
-            with_app(|app| app.player.send(Command::Refresh));
-            let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+            self.open(Kind::Controls);
         }
     }
-}
 
-fn press(window: HWND, lparam: LPARAM) {
-    let started_drag = with_app(|app| {
-        let (x, y) = app.mouse(lparam);
-        let command = match view::control_at(x, y) {
-            None => return false,
+    fn run(&mut self, action: Action) {
+        let command = match action {
+            Action::ToggleOverlay => return self.toggle_controls(),
+            Action::PlayPause => Command::PlayPause,
+            Action::Next => Command::Next,
+            Action::Previous => Command::Previous,
+            Action::SeekForward => Command::SeekBy(SEEK_STEP),
+            Action::SeekBack => Command::SeekBy(-SEEK_STEP),
+            Action::VolumeUp => Command::ChangeVolume(VOLUME_STEP),
+            Action::VolumeDown => Command::ChangeVolume(-VOLUME_STEP),
+            Action::Shuffle => Command::ToggleShuffle,
+            Action::Repeat => Command::CycleRepeat,
+        };
+        self.player.send(command);
+        self.pop_up();
+        self.show_volume = matches!(action, Action::VolumeUp | Action::VolumeDown);
+    }
+
+    fn player_changed(&mut self) {
+        let state = self.player.state();
+        let song = (state.title, state.artist);
+        if song != self.song {
+            let named = !song.0.is_empty();
+            self.song = song;
+            if named {
+                self.show_volume = false;
+                self.pop_up();
+            }
+        }
+    }
+
+    /// Moves the animations on and draws. `changed` means something other than time did.
+    fn frame(&mut self, changed: bool) -> Next {
+        let now = Instant::now();
+        let elapsed = now - self.last_frame;
+        self.last_frame = now;
+        if self.press.is_some() {
+            self.stay_longer();
+        }
+        if self.hide_at.is_some_and(|time| now >= time) {
+            self.shown = false;
+            self.hide_at = None;
+        }
+
+        let animate = self.settings.animations;
+        let target = if self.shown { 1.0 } else { 0.0 };
+        let fading = self.opacity != target;
+        if animate {
+            // The first frame after a pause must not jump to the end.
+            let elapsed = elapsed.min(Duration::from_millis(33)).as_secs_f32();
+            let time = if self.shown { FADE_IN } else { FADE_OUT };
+            let step = elapsed / time.as_secs_f32();
+            self.opacity += (target - self.opacity).clamp(-step, step);
+        } else {
+            self.opacity = target;
+        }
+        if self.opacity == 0.0 && !self.shown {
+            self.show_volume = false;
+            return Next {
+                visible: false,
+                raise: false,
+                timer: None,
+                glass: None,
+            };
+        }
+
+        let state = self.player.state();
+        let only_moving = !changed && !fading && now - self.last_full_frame < CLOCK_STEP;
+        if !only_moving {
+            self.last_full_frame = now;
+        }
+        if animate && state.playing {
+            let elapsed = elapsed.min(Duration::from_millis(100)).as_secs_f32();
+            self.phase = (self.phase + elapsed * WAVE_SPEED) % TAU;
+            self.spin = (self.spin + elapsed * DISC_SPEED) % TAU;
+        }
+
+        let layout = self.layout(&state);
+        let scale = self.screen.scale;
+        let size = real_size(&layout, scale);
+        let (x, y) = self.settings.place.corner(&self.screen, size);
+        // Fast at first, then slower.
+        let eased = 1.0 - (1.0 - self.opacity).powi(3);
+        let slide = if self.shown { 1.0 - eased } else { 0.0 };
+        // It comes from the nearest edge.
+        let from = if self.settings.place.y > 0.5 {
+            1.0
+        } else {
+            -1.0
+        };
+        self.spot = Spot {
+            x,
+            y: y + (from * slide * SLIDE * scale).round() as i32,
+            opacity: eased,
+        };
+        let frame = Frame {
+            layout: &layout,
+            state: &state,
+            bar: self.settings.bar,
+            dragging: match self.press {
+                Some(Press::Slider(control, value)) => Some((control, value)),
+                _ => None,
+            },
+            show_volume: self.show_volume,
+            phase: self.phase,
+            spin: self.spin,
+            blurred: self.blurred,
+            only_moving,
+        };
+        let moves = animate && state.playing && frame.moves();
+        let _ = self.view.show(&frame, scale, self.spot);
+
+        let timer = if self.opacity != target || moves {
+            // Windows rounds this up to about 60 frames per second.
+            Some(10)
+        } else if state.playing {
+            Some(CLOCK_STEP.as_millis() as u32)
+        } else {
+            None
+        };
+        // Wake up in time to hide the pop-up.
+        let hide_in = self.hide_at.map(|time| (time - now).as_millis() as u32 + 1);
+        let glass = self.settings.style == Style::Glass && self.blurred;
+        Next {
+            visible: true,
+            raise: !only_moving,
+            timer: match (timer, hide_in) {
+                (Some(timer), Some(hide_in)) => Some(timer.min(hide_in)),
+                (timer, hide_in) => timer.or(hide_in),
+            },
+            glass: glass.then(|| {
+                let radius = Style::Glass.look().panel_radius * layout.scale;
+                glass::Shape {
+                    area: area_at((self.spot.x, self.spot.y), size),
+                    radius: radius.min(layout.size.height / 2.0) * scale,
+                    opacity: eased,
+                }
+            }),
+        }
+    }
+
+    /// Mouse position on the screen, from a position in the window.
+    fn on_screen(&self, lparam: LPARAM) -> (i32, i32) {
+        let (x, y) = (lparam.0 as i16, (lparam.0 >> 16) as i16);
+        (self.spot.x + i32::from(x), self.spot.y + i32::from(y))
+    }
+
+    /// Mouse position in the units of `Layout`.
+    fn in_layout(&self, (x, y): (i32, i32)) -> (f32, f32) {
+        (
+            (x - self.spot.x) as f32 / self.screen.scale,
+            (y - self.spot.y) as f32 / self.screen.scale,
+        )
+    }
+
+    /// Returns true when a drag starts.
+    fn mouse_down(&mut self, lparam: LPARAM) -> bool {
+        let mouse = self.on_screen(lparam);
+        let (x, y) = self.in_layout(mouse);
+        let layout = self.layout(&self.player.state());
+        let size = real_size(&layout, self.screen.scale);
+        if let Some(edges) = Edges::at(layout.size, layout.scale, x, y) {
+            self.press = Some(Press::Resize {
+                edges,
+                from: mouse,
+                area: area_at((self.spot.x, self.spot.y), size),
+            });
+            return true;
+        }
+        let command = match layout.control_at(x, y) {
             Some(Control::Shuffle) => Command::ToggleShuffle,
             Some(Control::Previous) => Command::Previous,
             Some(Control::PlayPause) => Command::PlayPause,
             Some(Control::Next) => Command::Next,
             Some(Control::Repeat) => Command::CycleRepeat,
             Some(slider @ (Control::Seek | Control::Volume)) => {
-                app.drag(slider, x);
+                self.slide(&layout, slider, x);
+                return true;
+            }
+            None => {
+                self.press = Some(Press::Move {
+                    from: mouse,
+                    grab: (x / layout.size.width, y / layout.size.height),
+                    moved: false,
+                });
                 return true;
             }
         };
-        app.player.send(command);
+        self.player.send(command);
         false
-    });
-    if started_drag == Some(true) {
-        // Keeps the drag going when the mouse leaves the overlay.
-        unsafe { SetCapture(window) };
-        redraw(window);
-    }
-}
-
-impl App {
-    /// Mouse position in the units `view` uses.
-    fn mouse(&self, lparam: LPARAM) -> (f32, f32) {
-        let x = lparam.0 as i16;
-        let y = (lparam.0 >> 16) as i16;
-        (f32::from(x) / self.scale, f32::from(y) / self.scale)
     }
 
-    fn drag(&mut self, slider: Control, x: f32) {
-        let Some(value) = view::slider_value(slider, x) else {
+    fn slide(&mut self, layout: &Layout, slider: Control, x: f32) {
+        let Some(value) = layout.slider_value(slider, x) else {
             return;
         };
-        self.dragging = Some((slider, value));
+        self.press = Some(Press::Slider(slider, value));
         // Volume follows the mouse. Seeking waits for the release, so the song doesn't stutter.
         if slider == Control::Volume {
             self.player.send(Command::SetVolume(value));
         }
     }
+
+    /// Keeps the pop-up open while the mouse is on it.
+    fn stay_longer(&mut self) {
+        if let (Some(_), Some(seconds)) = (self.hide_at, self.settings.popup_seconds) {
+            self.hide_at = Some(Instant::now() + Duration::from_secs(seconds.into()));
+        }
+    }
+
+    fn mouse_moved(&mut self, lparam: LPARAM) {
+        self.stay_longer();
+        let mouse = self.on_screen(lparam);
+        match self.press {
+            None => {}
+            Some(Press::Slider(slider, _)) => {
+                let layout = self.layout(&self.player.state());
+                self.slide(&layout, slider, self.in_layout(mouse).0);
+            }
+            Some(Press::Move { from, grab, moved }) => {
+                let distance = (mouse.0 - from.0).abs().max((mouse.1 - from.1).abs());
+                if !moved && distance as f32 <= CLICK_SLACK * self.screen.scale {
+                    return;
+                }
+                self.press = Some(Press::Move {
+                    from,
+                    grab,
+                    moved: true,
+                });
+                self.move_to(mouse, grab);
+            }
+            Some(Press::Resize { edges, from, area }) => {
+                self.resize(edges, (mouse.0 - from.0, mouse.1 - from.1), area);
+            }
+        }
+    }
+
+    fn move_to(&mut self, mouse: (i32, i32), grab: (f32, f32)) {
+        // Its size in real pixels depends on the screen it is on.
+        self.screen = Screen::at(mouse.0, mouse.1);
+        let layout = self.layout(&self.player.state());
+        let size = real_size(&layout, self.screen.scale);
+        let corner = (
+            mouse.0 - (grab.0 * size.cx as f32).round() as i32,
+            mouse.1 - (grab.1 * size.cy as f32).round() as i32,
+        );
+        self.settings.place =
+            Place::from_corner(&self.screen, size, corner).snapped(&self.screen, size);
+        let is_main = self.screen.name == Screen::main().name;
+        self.settings.screen = (!is_main).then(|| self.screen.name.clone());
+    }
+
+    fn resize(&mut self, edges: Edges, moved: (i32, i32), area: RECT) {
+        let scale = self.screen.scale;
+        let length = |start: i32, end: i32, edge: i32, moved: i32| {
+            (end - start + edge * moved).max(1) as f32 / scale
+        };
+        let size = Size {
+            width: length(area.left, area.right, edges.x, moved.0),
+            height: length(area.top, area.bottom, edges.y, moved.1),
+        };
+        let size = size.clamped(self.kind, self.settings.style);
+        self.set_size(self.kind, size);
+        // The opposite edge stays where it was.
+        let real = real_size(&self.layout(&self.player.state()), scale);
+        let corner = (
+            if edges.x < 0 {
+                area.right - real.cx
+            } else {
+                area.left
+            },
+            if edges.y < 0 {
+                area.bottom - real.cy
+            } else {
+                area.top
+            },
+        );
+        self.settings.place = Place::from_corner(&self.screen, real, corner);
+    }
+
+    /// Returns true when a drag ends.
+    fn release(&mut self) -> bool {
+        let Some(press) = self.press.take() else {
+            return false;
+        };
+        match press {
+            Press::Slider(Control::Seek, value) => self.player.send(Command::SeekTo(value)),
+            Press::Slider(..) => {}
+            Press::Move { moved: true, .. } => self.save_place(),
+            Press::Move { .. } if self.kind == Kind::Popup => self.open(Kind::Controls),
+            Press::Move { .. } => {}
+            Press::Resize { .. } => {
+                self.save_size(self.kind);
+                self.save_place();
+            }
+        }
+        true
+    }
+
+    /// The pointer for the edge under the mouse.
+    fn cursor(&self) -> PCWSTR {
+        let mut mouse = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut mouse) };
+        let (x, y) = self.in_layout((mouse.x, mouse.y));
+        let layout = self.layout(&self.player.state());
+        Edges::at(layout.size, layout.scale, x, y).map_or(IDC_ARROW, Edges::cursor)
+    }
+
+    fn with_panel<T>(
+        &mut self,
+        action: impl FnOnce(&mut Panel, &Painter, &Info) -> T,
+    ) -> Option<T> {
+        let state = self.player.state();
+        let info = Info {
+            settings: &self.settings,
+            state: &state,
+            taken: &self.taken,
+            blurred: self.blurred,
+            save_problem: self.save_problem.as_deref(),
+        };
+        Some(action(self.panel.as_mut()?, &self.view.painter, &info))
+    }
+
+    fn apply(&mut self, change: Change) {
+        match change {
+            Change::Style(style) => {
+                let old = std::mem::replace(&mut self.settings.style, style);
+                self.save(&[("style", settings::name_in(&STYLES, style))]);
+                // Some styles have their own normal sizes.
+                for kind in [Kind::Popup, Kind::Controls] {
+                    let size = match kind {
+                        Kind::Popup => self.settings.popup_size,
+                        Kind::Controls => self.settings.controls_size,
+                    };
+                    let normal = SHAPES.iter().find(|(_, shape)| shape.size(old) == size);
+                    if let Some((_, shape)) = normal
+                        && shape.size(style) != size
+                    {
+                        self.set_size(kind, shape.size(style));
+                        self.save_size(kind);
+                    }
+                }
+            }
+            Change::Size(kind, shape) => {
+                self.set_size(kind, shape.size(self.settings.style));
+                self.save_size(kind);
+                // Show the one that changed.
+                self.open(kind);
+            }
+            Change::Bar(bar) => {
+                self.settings.bar = bar;
+                self.save(&[("bar", settings::name_in(&BARS, bar))]);
+            }
+            Change::Seconds(step) => {
+                let seconds = self.settings.popup_seconds.unwrap_or(0) as i32 + step;
+                let seconds = seconds.clamp(0, 60) as u32;
+                self.settings.popup_seconds = (seconds > 0).then_some(seconds);
+                let text = match self.settings.popup_seconds {
+                    Some(seconds) => seconds.to_string(),
+                    None => "none".to_owned(),
+                };
+                self.save(&[("popup_seconds", text)]);
+            }
+            Change::Animations => {
+                self.settings.animations ^= true;
+                let text = if self.settings.animations {
+                    "on"
+                } else {
+                    "off"
+                };
+                self.save(&[("animations", text.to_owned())]);
+            }
+            Change::ResetPlace => {
+                self.settings.place = Place::default();
+                self.settings.screen = None;
+                self.screen = Screen::main();
+                self.save_place();
+            }
+            Change::Hotkey(index, hotkey) => {
+                self.settings.hotkeys[index] = hotkey;
+                let text = hotkey.map_or("none".to_owned(), |hotkey| hotkey.to_string());
+                self.save(&[(ACTIONS[index].0, text)]);
+                self.stop_capture();
+            }
+        }
+    }
+
+    fn stop_capture(&mut self) {
+        if let Some(panel) = &mut self.panel
+            && panel.capturing()
+        {
+            panel.capture(None);
+            self.register_hotkeys();
+        }
+    }
 }
 
-fn redraw(window: HWND) {
-    let _ = unsafe { InvalidateRect(Some(window), None, false) };
+fn area_at((x, y): (i32, i32), size: SIZE) -> RECT {
+    RECT {
+        left: x,
+        top: y,
+        right: x + size.cx,
+        bottom: y + size.cy,
+    }
+}
+
+/// Draws the next frame, and sets the timer for the one after it.
+fn update(window: HWND, changed: bool) {
+    let Some(next) = with_app(|app| app.frame(changed)) else {
+        return;
+    };
+    unsafe {
+        if next.raise {
+            // Also puts the overlay back on top, in case the game went over it.
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+            let _ = SetWindowPos(window, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+        } else if !next.visible {
+            let _ = ShowWindow(window, SW_HIDE);
+        }
+        if next.raise || !next.visible {
+            update_glass(window, next.glass);
+        }
+        match next.timer {
+            Some(time) => {
+                SetTimer(Some(window), FRAME_TIMER, time, None);
+            }
+            None => {
+                let _ = KillTimer(Some(window), FRAME_TIMER);
+            }
+        }
+    }
+}
+
+fn update_glass(window: HWND, shape: Option<glass::Shape>) {
+    GLASS.with_borrow_mut(|glass| {
+        let Some(shape) = shape else {
+            if let Some(glass) = glass {
+                glass.hide();
+            }
+            return;
+        };
+        if glass.is_none() {
+            *glass = Glass::new().ok();
+        }
+        let shown = glass
+            .as_ref()
+            .is_some_and(|glass| glass.show(window, &shape).is_ok());
+        if !shown {
+            // The next full frame draws Glass without blur.
+            with_app(|app| app.blurred = false);
+        }
+    });
+}
+
+fn open_settings(window: HWND) {
+    let Some((open, scale, icon, spot)) = with_app(|app| {
+        app.open(Kind::Controls);
+        let open = app.panel.as_ref().map(|panel| panel.window);
+        (open, app.screen.scale, app.icon, app.spot)
+    }) else {
+        return;
+    };
+    update(window, true);
+    if let Some(open) = open {
+        return panel::show(open);
+    }
+    let near = POINT {
+        x: spot.x,
+        y: spot.y,
+    };
+    if let Ok(panel) = panel::open(near, scale, icon) {
+        let window = panel.window;
+        with_app(|app| app.panel = Some(panel));
+        panel::show(window);
+    }
+}
+
+fn panel_closed() {
+    let window = with_app(|app| {
+        app.stop_capture();
+        app.panel = None;
+        app.shown = false;
+        app.window
+    });
+    if let Some(window) = window {
+        update(window, true);
+    }
+}
+
+fn panel_pressed(press: PanelPress) {
+    let Some(window) = with_app(|app| {
+        match press {
+            PanelPress::Change(change) => app.apply(change),
+            PanelPress::Capture(index) => {
+                app.unregister_hotkeys();
+                if let Some(panel) = &mut app.panel {
+                    panel.capture(Some(index));
+                }
+            }
+            PanelPress::StopCapture => app.stop_capture(),
+            _ => {}
+        }
+        app.window
+    }) else {
+        return;
+    };
+    match press {
+        PanelPress::Quit => {
+            let _ = unsafe { DestroyWindow(window) };
+        }
+        PanelPress::WindowsColors => unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                w!("ms-settings:colors"),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            );
+        },
+        _ => update(window, true),
+    }
+}
+
+fn open_menu(window: HWND) {
+    match tray::menu(window) {
+        Some(Choice::Controls) => {
+            with_app(App::toggle_controls);
+            update(window, true);
+        }
+        Some(Choice::Settings) => open_settings(window),
+        Some(Choice::Quit) => {
+            let _ = unsafe { DestroyWindow(window) };
+        }
+        None => {}
+    }
+}
+
+fn redraw_panel() {
+    let panel = with_app(|app| app.panel.as_ref().map(|panel| panel.window));
+    if let Some(panel) = panel.flatten() {
+        panel::redraw(panel);
+    }
 }
 
 unsafe extern "system" fn window_proc(
@@ -256,66 +978,123 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match message {
-        WM_PAINT => {
-            with_app(|app| {
-                let state = app.player.state();
-                let _ = app.view.draw(&state, app.dragging);
-            });
-            let _ = unsafe { ValidateRect(Some(window), None) };
+        WM_TIMER => {}
+        WM_PLAYER_CHANGED => {
+            with_app(App::player_changed);
+            redraw_panel();
         }
-        // Drawing covers the whole window, so erasing first would only flicker.
-        WM_ERASEBKGND => return LRESULT(1),
-        WM_PLAYER_CHANGED => redraw(window),
-        WM_TIMER => {
-            let visible = unsafe { IsWindowVisible(window).as_bool() };
-            if visible && with_app(|app| app.player.state().playing) == Some(true) {
-                redraw(window);
-            }
+        WM_HOTKEY => {
+            with_app(|app| {
+                if let Some((.., action)) = ACTIONS.get(wparam.0) {
+                    app.run(*action);
+                }
+            });
         }
         // A click must not take focus from the game.
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
-        WM_LBUTTONDOWN => press(window, lparam),
+        WM_LBUTTONDOWN => {
+            if with_app(|app| app.mouse_down(lparam)) == Some(true) {
+                // Keeps the drag going when the mouse leaves the overlay.
+                unsafe { SetCapture(window) };
+            }
+        }
         WM_MOUSEMOVE => {
             let dragging = with_app(|app| {
-                if let Some((slider, _)) = app.dragging {
-                    let (x, _) = app.mouse(lparam);
-                    app.drag(slider, x);
-                }
-                app.dragging.is_some()
+                app.mouse_moved(lparam);
+                app.press.is_some()
             });
-            if dragging == Some(true) {
-                redraw(window);
+            // Nothing looks different when the mouse only passes over it.
+            if dragging != Some(true) {
+                return LRESULT(0);
             }
         }
         WM_LBUTTONUP => {
-            let released = with_app(|app| {
-                let dragged = app.dragging.take();
-                if let Some((Control::Seek, value)) = dragged {
-                    app.player.send(Command::SeekTo(value));
-                }
-                dragged.is_some()
-            });
-            if released == Some(true) {
+            if with_app(App::release) == Some(true) {
                 let _ = unsafe { ReleaseCapture() };
+                redraw_panel();
             }
         }
         // Another window took the mouse, so the drag is over.
         WM_CAPTURECHANGED => {
-            with_app(|app| app.dragging = None);
-            redraw(window);
+            with_app(|app| app.press = None);
         }
-        WM_HOTKEY => {
-            let action = with_app(|app| app.actions.get(wparam.0).copied()).flatten();
-            if let Some(action) = action {
-                run_action(window, action);
-            }
+        WM_SETCURSOR if lparam.0 as u32 & 0xffff == HTCLIENT => {
+            let Some(cursor) = with_app(|app| app.cursor()) else {
+                return LRESULT(0);
+            };
+            unsafe { SetCursor(LoadCursorW(None, cursor).ok()) };
+            return LRESULT(1);
         }
-        // Temporary way to quit until there is a tray icon or a close button.
         WM_RBUTTONUP => {
-            let _ = unsafe { DestroyWindow(window) };
+            open_menu(window);
+            return LRESULT(0);
         }
-        WM_DESTROY => unsafe { PostQuitMessage(0) },
-        _ => return unsafe { DefWindowProcW(window, message, wparam, lparam) },
+        WM_TRAY => {
+            match lparam.0 as u32 {
+                WM_LBUTTONUP => open_settings(window),
+                WM_RBUTTONUP => open_menu(window),
+                _ => {}
+            }
+            return LRESULT(0);
+        }
+        WM_OPEN_SETTINGS => {
+            open_settings(window);
+            return LRESULT(0);
+        }
+        WM_DISPLAYCHANGE => {
+            with_app(|app| {
+                app.screen = app
+                    .settings
+                    .screen
+                    .as_deref()
+                    .map_or_else(Screen::main, Screen::named);
+            });
+        }
+        WM_SETTINGCHANGE => {
+            let changed = with_app(|app| {
+                let blurred = glass::is_available();
+                std::mem::replace(&mut app.blurred, blurred) != blurred
+            });
+            if changed != Some(true) {
+                return LRESULT(0);
+            }
+            redraw_panel();
+        }
+        WM_DESTROY => {
+            unsafe { PostQuitMessage(0) };
+            return LRESULT(0);
+        }
+        _ => {
+            if with_app(|app| app.taskbar_created == message) == Some(true) {
+                if let Some(icon) = with_app(|app| app.icon) {
+                    tray::add(window, icon);
+                }
+                return LRESULT(0);
+            }
+            return unsafe { DefWindowProcW(window, message, wparam, lparam) };
+        }
     }
+    update(window, message != WM_TIMER);
     LRESULT(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_edges_and_corners() {
+        let size = Size {
+            width: 200.0,
+            height: 100.0,
+        };
+        let edges = |x, y| Edges::at(size, 1.0, x, y).map(|edges| (edges.x, edges.y));
+        assert_eq!(edges(100.0, 50.0), None);
+        assert_eq!(edges(2.0, 50.0), Some((-1, 0)));
+        assert_eq!(edges(198.0, 90.0), Some((1, 1)));
+        assert_eq!(edges(190.0, 90.0), Some((1, 1)));
+        assert_eq!(edges(100.0, 1.0), Some((0, -1)));
+        assert_eq!(edges(10.0, 1.0), Some((-1, -1)));
+        assert_eq!(edges(10.0, 50.0), None);
+    }
 }

@@ -1,332 +1,861 @@
-//! Draws the overlay and knows where its controls are. Plain on purpose until the design pass.
+//! Draws the overlay in each style.
+//!
+//! Each frame goes to a bitmap in memory, and Windows blends that bitmap over the game.
 
-use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D_SIZE_U, D2D1_COLOR_F};
-use windows::Win32::Graphics::Direct2D::{
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
-};
-use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-    DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
-};
-use windows::core::{PCWSTR, Result, w};
+use std::sync::Arc;
 
+use windows::Win32::Foundation::{HWND, POINT, RECT, SIZE};
+use windows::Win32::Graphics::Direct2D::Common::{D2D_SIZE_U, D2D1_COLOR_F};
+use windows::Win32::Graphics::Direct2D::ID2D1Brush;
+use windows::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION};
+use windows::Win32::UI::WindowsAndMessaging::{
+    ULW_ALPHA, UPDATELAYEREDWINDOWINFO, UpdateLayeredWindowIndirect,
+};
+use windows::core::Result;
+
+use crate::cover::{Cover, Palette};
+use crate::layout::{Control, Controls, Layout, Rect, Shape, grow, rect};
+use crate::motion::{Disc, Piece, Pixel, Wave, WaveLook, add_shadow, catch_clicks};
+use crate::paint::{Align, Canvas, Font, Gradient, Painter};
 use crate::player::{Repeat, SECOND, State};
+use crate::settings::Bar;
+use crate::style::{Colors, Look, Style, black, color, hex, white};
 
-// All sizes are in pixels at 100% display scaling.
-pub const WIDTH: f32 = 340.0;
-pub const HEIGHT: f32 = 120.0;
+const ICON_NOTE: &str = "\u{E8D6}";
+const ICON_SPEAKER: &str = "\u{E767}";
 
-const TITLE: D2D_RECT_F = rect(16.0, 10.0, 324.0, 30.0);
-const ARTIST: D2D_RECT_F = rect(16.0, 30.0, 324.0, 48.0);
-const ELAPSED: D2D_RECT_F = rect(16.0, 52.0, 54.0, 72.0);
-const LENGTH: D2D_RECT_F = rect(286.0, 52.0, 324.0, 72.0);
-const SEEK_BAR: D2D_RECT_F = rect(60.0, 52.0, 280.0, 72.0);
-const SHUFFLE: D2D_RECT_F = rect(8.0, 78.0, 40.0, 110.0);
-const PREVIOUS: D2D_RECT_F = rect(42.0, 78.0, 74.0, 110.0);
-const PLAY: D2D_RECT_F = rect(76.0, 78.0, 108.0, 110.0);
-const NEXT: D2D_RECT_F = rect(110.0, 78.0, 142.0, 110.0);
-const REPEAT: D2D_RECT_F = rect(144.0, 78.0, 176.0, 110.0);
-const SPEAKER: D2D_RECT_F = rect(196.0, 78.0, 220.0, 110.0);
-const VOLUME_BAR: D2D_RECT_F = rect(226.0, 78.0, 324.0, 110.0);
-
-const BACKGROUND: D2D1_COLOR_F = gray(0.08);
-const TEXT: D2D1_COLOR_F = gray(0.95);
-const MUTED: D2D1_COLOR_F = gray(0.62);
-const TRACK: D2D1_COLOR_F = gray(0.27);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Control {
-    Shuffle,
-    Previous,
-    PlayPause,
-    Next,
-    Repeat,
-    Seek,
-    Volume,
+/// Everything one frame depends on.
+pub struct Frame<'a> {
+    pub layout: &'a Layout,
+    pub state: &'a State,
+    pub bar: Bar,
+    /// Shows a slider at the mouse instead of at its real value.
+    pub dragging: Option<(Control, f32)>,
+    /// Shows the volume in place of the artist and the song position.
+    pub show_volume: bool,
+    /// Moves the wave, in radians.
+    pub phase: f32,
+    /// Turns the vinyl, in radians.
+    pub spin: f32,
+    /// Whether Windows blurs the game behind a Glass overlay.
+    pub blurred: bool,
+    /// Redraws only the moving parts. Everything else must be unchanged.
+    pub only_moving: bool,
 }
 
-const CONTROLS: [(D2D_RECT_F, Control); 7] = [
-    (SHUFFLE, Control::Shuffle),
-    (PREVIOUS, Control::Previous),
-    (PLAY, Control::PlayPause),
-    (NEXT, Control::Next),
-    (REPEAT, Control::Repeat),
-    (SEEK_BAR, Control::Seek),
-    (VOLUME_BAR, Control::Volume),
-];
-
-pub fn control_at(x: f32, y: f32) -> Option<Control> {
-    CONTROLS
-        .iter()
-        .find(|(area, _)| {
-            (area.left..area.right).contains(&x) && (area.top..area.bottom).contains(&y)
-        })
-        .map(|(_, control)| *control)
-}
-
-/// How far along a slider `x` is, from 0 to 1. `None` for buttons.
-pub fn slider_value(control: Control, x: f32) -> Option<f32> {
-    let bar = match control {
-        Control::Seek => SEEK_BAR,
-        Control::Volume => VOLUME_BAR,
-        _ => return None,
-    };
-    Some(((x - bar.left) / (bar.right - bar.left)).clamp(0.0, 1.0))
-}
-
-pub struct View {
-    window: HWND,
-    dpi: f32,
-    factory: ID2D1Factory,
-    canvas: Option<Canvas>,
-    title: IDWriteTextFormat,
-    text: IDWriteTextFormat,
-    time_left: IDWriteTextFormat,
-    time_right: IDWriteTextFormat,
-    icon: IDWriteTextFormat,
-}
-
-struct Canvas {
-    target: ID2D1HwndRenderTarget,
-    brush: ID2D1SolidColorBrush,
-}
-
-impl View {
-    pub fn new(window: HWND, dpi: f32) -> Result<Self> {
-        let font = w!("Segoe UI");
-        let icons = w!("Segoe MDL2 Assets");
-        let left = DWRITE_TEXT_ALIGNMENT_LEADING;
-        let right = DWRITE_TEXT_ALIGNMENT_TRAILING;
-        let center = DWRITE_TEXT_ALIGNMENT_CENTER;
-        unsafe {
-            let fonts: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            Ok(Self {
-                window,
-                dpi,
-                factory: D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?,
-                canvas: None,
-                title: text_format(&fonts, font, 14.0, 600, left)?,
-                text: text_format(&fonts, font, 12.0, 400, left)?,
-                time_left: text_format(&fonts, font, 11.0, 400, left)?,
-                time_right: text_format(&fonts, font, 11.0, 400, right)?,
-                icon: text_format(&fonts, icons, 15.0, 400, center)?,
-            })
-        }
+impl Frame<'_> {
+    pub fn shows_position(&self) -> bool {
+        !self.show_volume || self.layout.controls.is_some()
     }
 
-    /// `dragging` shows a slider at the mouse instead of at its real value.
-    pub fn draw(&mut self, state: &State, dragging: Option<(Control, f32)>) -> Result<()> {
-        let canvas = match self.canvas.take() {
-            Some(canvas) => canvas,
-            None => self.create_canvas()?,
-        };
-        unsafe {
-            canvas.target.BeginDraw();
-            canvas.target.Clear(Some(&BACKGROUND));
-            self.draw_content(&canvas, state, dragging);
-            // On an error the canvas is dropped, and the next draw makes a new one.
-            canvas.target.EndDraw(None, None)?;
+    fn shows_wave(&self) -> bool {
+        self.bar == Bar::Wave && self.shows_position()
+    }
+
+    /// Whether anything moves while the song plays.
+    pub fn moves(&self) -> bool {
+        self.shows_wave() || self.layout.disc.is_some()
+    }
+
+    fn dragged(&self, control: Control) -> Option<f32> {
+        self.dragging
+            .filter(|(target, _)| *target == control)
+            .map(|(_, value)| value)
+    }
+
+    /// How far the song is, from 0 to 1.
+    fn played(&self) -> f32 {
+        self.dragged(Control::Seek)
+            .unwrap_or(if self.state.duration > 0 {
+                self.state.position() as f32 / self.state.duration as f32
+            } else {
+                0.0
+            })
+            .clamp(0.0, 1.0)
+    }
+
+    fn volume(&self) -> f32 {
+        self.dragged(Control::Volume)
+            .or(self.state.volume)
+            .unwrap_or(0.0)
+    }
+
+    fn palette(&self) -> Palette {
+        self.state
+            .cover
+            .as_ref()
+            .map_or(Palette::neutral(), |cover| cover.palette)
+    }
+}
+
+/// Where a frame goes on the screen, in real pixels.
+#[derive(Clone, Copy)]
+pub struct Spot {
+    pub x: i32,
+    pub y: i32,
+    /// From 0 to 1.
+    pub opacity: f32,
+}
+
+/// Real size of an overlay on a screen with this display scaling.
+pub fn real_size(layout: &Layout, scale: f32) -> SIZE {
+    SIZE {
+        cx: (layout.size.width * scale).round() as i32,
+        cy: (layout.size.height * scale).round() as i32,
+    }
+}
+
+/// The picture of an overlay, kept between frames.
+pub struct Picture {
+    pub canvas: Canvas,
+    cover: Option<CachedCover>,
+    /// The moving parts, and what is behind them. Empty until the first frame.
+    moving: Vec<(RECT, Vec<Pixel>)>,
+    drawn: bool,
+}
+
+struct CachedCover {
+    cover: Arc<Cover>,
+    area: Rect,
+    brush: ID2D1Brush,
+}
+
+impl Picture {
+    pub fn new(painter: &Painter, layout: &Layout, scale: f32) -> Result<Self> {
+        Ok(Self {
+            canvas: Canvas::new(painter, real_size(layout, scale), scale)?,
+            cover: None,
+            moving: Vec::new(),
+            drawn: false,
+        })
+    }
+
+    /// Returns the part that has changed.
+    pub fn draw(&mut self, painter: &Painter, frame: &Frame) -> Result<RECT> {
+        // A new picture is empty, so it needs everything.
+        let only_moving = frame.only_moving && self.drawn;
+        if !only_moving {
+            self.draw_still(painter, frame)?;
         }
-        self.canvas = Some(canvas);
+        self.draw_moving(frame);
+        self.drawn = true;
+        if only_moving && !self.moving.is_empty() {
+            let (mut dirty, _) = self.moving[0];
+            for (area, _) in &self.moving {
+                dirty.left = dirty.left.min(area.left);
+                dirty.top = dirty.top.min(area.top);
+                dirty.right = dirty.right.max(area.right);
+                dirty.bottom = dirty.bottom.max(area.bottom);
+            }
+            return Ok(dirty);
+        }
+        Ok(RECT {
+            left: 0,
+            top: 0,
+            right: self.canvas.size.cx,
+            bottom: self.canvas.size.cy,
+        })
+    }
+
+    fn draw_still(&mut self, painter: &Painter, frame: &Frame) -> Result<()> {
+        let layout = frame.layout;
+        self.load_cover(frame)?;
+        let artist = Artist {
+            canvas: &self.canvas,
+            painter,
+            frame,
+            look: layout.style.look(),
+            colors: layout.style.colors(frame.palette()),
+            scale: layout.scale,
+        };
+        self.canvas
+            .draw(&D2D1_COLOR_F::default(), || artist.draw(&self.cover))?;
+
+        let width = self.canvas.size.cx as usize;
+        let mut whole = Piece {
+            pixels: self.canvas.surface.pixels(),
+            width,
+        };
+        if layout.style == Style::Bare {
+            add_shadow(&mut whole, layout.scale * self.canvas.scale);
+        }
+        if matches!(layout.style, Style::Bare | Style::Split) {
+            catch_clicks(&mut whole);
+        }
+
+        // Keep what is behind the moving parts, so they can be drawn again.
+        let mut areas = Vec::new();
+        if frame.shows_wave() {
+            areas.push(self.canvas.pixels(&layout.bar));
+        }
+        if let Some(disc) = &layout.disc {
+            let mut area = self.canvas.pixels(&grow(disc, 1.0));
+            // The cover hides the rest.
+            area.left = (layout.cover.right * self.canvas.scale).round() as i32;
+            areas.push(area);
+        }
+        let pixels = self.canvas.surface.pixels();
+        self.moving = areas
+            .into_iter()
+            .map(|area| {
+                let behind = rows(&area, width)
+                    .flat_map(|row| pixels[row].iter().copied())
+                    .collect();
+                (area, behind)
+            })
+            .collect();
         Ok(())
     }
 
-    fn draw_content(&self, canvas: &Canvas, state: &State, dragging: Option<(Control, f32)>) {
-        let dragged = |control| {
-            dragging
-                .filter(|(target, _)| *target == control)
-                .map(|(_, value)| value)
-        };
+    fn draw_moving(&mut self, frame: &Frame) {
+        let layout = frame.layout;
+        let colors = layout.style.colors(frame.palette());
+        let scale = layout.scale * self.canvas.scale;
+        let screen_width = self.canvas.size.cx as usize;
+        // Same order as in `draw_still`.
+        let mut areas = self.moving.iter();
+        let mut parts = Vec::new();
+        if frame.shows_wave()
+            && let Some((area, behind)) = areas.next()
+        {
+            let mut pixels = behind.clone();
+            let wave = Wave {
+                look: match layout.style {
+                    Style::Bare => WaveLook::Outlined,
+                    Style::Pixel => WaveLook::Dots(2.6 * scale),
+                    Style::Terminal => WaveLook::Columns(MONO_WIDTH * 12.0 * scale),
+                    _ => WaveLook::Line,
+                },
+                phase: frame.phase,
+                scale,
+            };
+            let mut piece = Piece {
+                pixels: &mut pixels,
+                width: (area.right - area.left) as usize,
+            };
+            wave.draw(&mut piece, frame.played(), &colors.fill, &colors.track);
+            parts.push((*area, pixels));
+        }
+        if let (Some(disc), Some((area, behind))) = (&layout.disc, areas.next()) {
+            let mut pixels = behind.clone();
+            let real = self.canvas.scale;
+            Disc {
+                x: (disc.left + disc.right) / 2.0 * real - area.left as f32,
+                y: (disc.top + disc.bottom) / 2.0 * real - area.top as f32,
+                radius: (disc.right - disc.left) / 2.0 * real,
+                angle: frame.spin,
+                scale,
+                label: color(frame.palette().accent),
+            }
+            .draw(&mut Piece {
+                pixels: &mut pixels,
+                width: (area.right - area.left) as usize,
+            });
+            parts.push((*area, pixels));
+        }
+        let screen = self.canvas.surface.pixels();
+        for (area, pixels) in parts {
+            let width = (area.right - area.left) as usize;
+            for (row, new) in rows(&area, screen_width).zip(pixels.chunks_exact(width)) {
+                screen[row].copy_from_slice(new);
+            }
+        }
+    }
 
+    /// Fits the whole cover in its place. Spotify doesn't allow cropping.
+    fn load_cover(&mut self, frame: &Frame) -> Result<()> {
+        let Some(cover) = &frame.state.cover else {
+            self.cover = None;
+            return Ok(());
+        };
+        let place = &frame.layout.cover;
+        let (width, height) = (cover.width as f32, cover.height as f32);
+        let fit = ((place.right - place.left) / width).min((place.bottom - place.top) / height);
+        let (width, height) = (width * fit, height * fit);
+        let left = (place.left + place.right - width) / 2.0;
+        let top = (place.top + place.bottom - height) / 2.0;
+        let area = rect(left, top, left + width, top + height);
+        let cached = self
+            .cover
+            .as_ref()
+            .is_some_and(|old| Arc::ptr_eq(&old.cover, cover) && old.area == area);
+        if cached {
+            return Ok(());
+        }
+        let pixels = |value: f32| ((value * self.canvas.scale).round() as u32).max(1);
+        let size = D2D_SIZE_U {
+            width: pixels(width),
+            height: pixels(height),
+        };
+        let scaled = cover.scaled(size.width, size.height);
+        self.cover = Some(CachedCover {
+            cover: Arc::clone(cover),
+            area,
+            brush: self.canvas.picture(&scaled, size, (left, top))?,
+        });
+        Ok(())
+    }
+}
+
+/// The pixels of each row of `area`, in a bitmap of this width.
+fn rows(area: &RECT, width: usize) -> impl Iterator<Item = std::ops::Range<usize>> + use<> {
+    let (left, right) = (area.left as usize, area.right as usize);
+    (area.top as usize..area.bottom as usize)
+        .map(move |line| line * width + left..line * width + right)
+}
+
+/// Width of a character in the terminal font, as a share of its size.
+const MONO_WIDTH: f32 = 0.6;
+
+/// Draws everything that doesn't move.
+struct Artist<'a> {
+    canvas: &'a Canvas,
+    painter: &'a Painter,
+    frame: &'a Frame<'a>,
+    look: Look,
+    colors: Colors,
+    scale: f32,
+}
+
+impl Artist<'_> {
+    fn draw(&self, cover: &Option<CachedCover>) -> Result<()> {
+        self.panel()?;
+        self.cover(cover);
+        self.song();
+        let layout = self.frame.layout;
+        if self.frame.shows_position() {
+            self.bar(&layout.bar, self.frame.played());
+        } else {
+            self.flat_bar(&layout.bar, self.frame.volume(), 5.0, &self.colors);
+        }
+        if let Some(controls) = &layout.controls {
+            self.controls(controls)?;
+        }
+        Ok(())
+    }
+
+    fn style(&self) -> Style {
+        self.frame.layout.style
+    }
+
+    fn font(&self, size: f32, weight: i32, align: Align) -> Font {
+        Font {
+            family: self.look.family,
+            size: size * self.scale,
+            weight,
+            align,
+        }
+    }
+
+    fn text(&self, text: &str, font: Font, area: &Rect, color: &D2D1_COLOR_F) {
+        self.canvas.text(self.painter, text, font, area, color);
+    }
+
+    fn panel(&self) -> Result<()> {
+        let (canvas, k) = (self.canvas, self.scale);
+        let panel = &self.frame.layout.panel;
+        let palette = self.frame.palette();
+        let (deep, mid) = (color(palette.deep), color(palette.mid));
+        let height = panel.bottom - panel.top;
+        let radius = (self.look.panel_radius * k).min(height / 2.0);
+        let down = |stops| Gradient {
+            from: (panel.left, panel.top),
+            to: (panel.left, panel.bottom),
+            stops,
+        };
+        match self.style() {
+            Style::Tint | Style::Split => {
+                let across = Gradient {
+                    from: (panel.left, panel.top),
+                    to: (panel.right, panel.top + height * 0.6),
+                    stops: &[(0.0, deep), (1.0, mid)],
+                };
+                canvas.fill_gradient(panel, radius, &across)?;
+            }
+            Style::Glass => {
+                // Without blur, the game behind is sharp and needs more shade.
+                let (top, bottom) = if self.frame.blurred {
+                    (0.42, 0.58)
+                } else {
+                    (0.62, 0.76)
+                };
+                let shade = |opacity| D2D1_COLOR_F {
+                    a: opacity,
+                    ..hex(0x10141a)
+                };
+                let shades = [(0.0, shade(top)), (1.0, shade(bottom))];
+                canvas.fill_gradient(panel, radius, &down(&shades))?;
+                // Light collects at the edge, strongest at the top.
+                for step in 0..5 {
+                    let inset = 1.0 + step as f32;
+                    let glow = 0.07 * (1.0 - step as f32 / 5.0);
+                    canvas.outline(&grow(panel, -inset), radius - inset, 1.0, &white(glow));
+                }
+                let edge = [
+                    (0.0, white(0.6)),
+                    (0.35, white(0.16)),
+                    (0.75, white(0.1)),
+                    (1.0, white(0.3)),
+                ];
+                canvas.outline_gradient(panel, radius, 1.0, &down(&edge))?;
+            }
+            Style::Bare => {}
+            Style::Receiver => {
+                let silver = [(0.0, hex(0xcdd1d5)), (1.0, hex(0xa3a8ae))];
+                canvas.fill(panel, radius, &hex(0x4a4e54));
+                let front = rect(panel.left, panel.top, panel.right, panel.bottom - 1.5 * k);
+                canvas.fill_gradient(&front, radius, &down(&silver))?;
+                // Brushed metal.
+                let mut y = front.top + 2.0;
+                while y < front.bottom - 1.0 {
+                    let line = rect(front.left, y, front.right, y + 1.0);
+                    canvas.fill(&line, 0.0, &black(0.04));
+                    y += 2.0;
+                }
+                let shine = [(0.0, white(0.9)), (0.12, white(0.0)), (1.0, white(0.0))];
+                canvas.outline_gradient(&front, radius, 1.0, &down(&shine))?;
+                if let Some(display) = &self.frame.layout.display {
+                    self.display(display)?;
+                }
+            }
+            Style::Terminal => {
+                canvas.fill(panel, 0.0, &hex(0x0c0e11));
+                canvas.outline(panel, 0.0, 1.0, &hex(0x4a505a));
+            }
+            Style::Record => canvas.fill(panel, radius, &hex(0x17181b)),
+            Style::Pixel => {
+                canvas.set_hard_edges(true);
+                let frame = panel.left;
+                let edge = hex(0x0b0b10);
+                let whole = grow(panel, frame);
+                let fill = |area: Rect, color| canvas.fill(&canvas.snapped(&area), 0.0, color);
+                // Two crossing boxes leave the corners out.
+                let tall = rect(panel.left, whole.top, panel.right, whole.bottom);
+                fill(tall, &edge);
+                fill(
+                    rect(whole.left, panel.top, whole.right, panel.bottom),
+                    &edge,
+                );
+                fill(*panel, &deep);
+                let top = panel.top + frame;
+                fill(rect(panel.left, panel.top, panel.right, top), &mid);
+                let bottom = panel.bottom - frame;
+                fill(
+                    rect(panel.left, bottom, panel.right, panel.bottom),
+                    &black(0.27),
+                );
+                canvas.set_hard_edges(false);
+            }
+        }
+        Ok(())
+    }
+
+    /// The sunken display of the receiver.
+    fn display(&self, area: &Rect) -> Result<()> {
+        let (canvas, k) = (self.canvas, self.scale);
+        let radius = 3.0 * k;
+        let light = rect(area.left, area.top, area.right, area.bottom + 1.0);
+        canvas.fill(&light, radius, &white(0.6));
+        canvas.fill(area, radius, &hex(0x0a1716));
+        let shade = Gradient {
+            from: (area.left, area.top),
+            to: (area.left, area.top + 6.0 * k),
+            stops: &[(0.0, black(0.8)), (1.0, black(0.0))],
+        };
+        canvas.fill_gradient(area, radius, &shade)
+    }
+
+    fn cover(&self, cover: &Option<CachedCover>) {
+        let (canvas, k) = (self.canvas, self.scale);
+        let radius = self.look.cover_radius * k.min(1.5);
+        let area = cover
+            .as_ref()
+            .map_or(self.frame.layout.cover, |cover| cover.area);
+        match self.style() {
+            Style::Receiver => canvas.fill(&grow(&area, 2.0 * k), 3.0 * k, &hex(0x1c1f22)),
+            Style::Pixel => {
+                canvas.set_hard_edges(true);
+                let edge = canvas.snapped(&grow(&area, 3.0 * k));
+                canvas.fill(&edge, 0.0, &hex(0x0b0b10));
+                canvas.set_hard_edges(false);
+            }
+            _ => {}
+        }
+        match cover {
+            Some(cover) => canvas.fill_picture(&area, radius, &cover.brush),
+            None => {
+                let (back, note) = match self.style() {
+                    Style::Bare => (black(0.5), white(0.8)),
+                    // Something to hide the vinyl and the dark edges.
+                    _ => (hex(0x2c3036), white(0.6)),
+                };
+                canvas.fill(&area, radius, &back);
+                let size = (area.bottom - area.top) * 0.36;
+                self.text(ICON_NOTE, Font::icon(size), &area, &note);
+            }
+        }
+    }
+
+    fn song(&self) {
+        let (layout, state) = (self.frame.layout, self.frame.state);
         let title = match (state.connected, state.title.is_empty()) {
             (false, _) => "Spotify isn't open",
             (true, true) => "Nothing playing",
             (true, false) => &state.title,
         };
-        canvas.text(title, &self.title, &TITLE, &TEXT);
-        canvas.text(&state.artist, &self.text, &ARTIST, &MUTED);
-
-        let played = dragged(Control::Seek).unwrap_or(if state.duration > 0 {
-            state.position() as f32 / state.duration as f32
+        let subtitle = if self.frame.show_volume && layout.controls.is_none() {
+            &format!("Volume {}%", (self.frame.volume() * 100.0).round())
         } else {
-            0.0
-        });
-        let elapsed = (state.duration as f64 * f64::from(played)) as i64;
-        canvas.text(&clock(elapsed), &self.time_left, &ELAPSED, &MUTED);
-        canvas.text(&clock(state.duration), &self.time_right, &LENGTH, &MUTED);
-        canvas.slider(&SEEK_BAR, (state.duration > 0).then_some(played));
-
-        let on = |active| if active { &TEXT } else { &MUTED };
-        let play = if state.playing {
-            "\u{E769}"
-        } else {
-            "\u{E768}"
+            &state.artist
         };
-        let repeat = if state.repeat == Repeat::One {
-            "\u{E8ED}"
-        } else {
-            "\u{E8EE}"
+        let step = match layout.shape {
+            Shape::Strip => 0,
+            Shape::Compact => 1,
+            _ => 2,
         };
-        let repeating = state.repeat != Repeat::Off;
-        canvas.text("\u{E8B1}", &self.icon, &SHUFFLE, on(state.shuffle));
-        canvas.text("\u{E892}", &self.icon, &PREVIOUS, &TEXT);
-        canvas.text(play, &self.icon, &PLAY, &TEXT);
-        canvas.text("\u{E893}", &self.icon, &NEXT, &TEXT);
-        canvas.text(repeat, &self.icon, &REPEAT, on(repeating));
-        // Brightness alone is hard to see, so active buttons also get a dot.
-        if state.shuffle {
-            canvas.dot(&SHUFFLE);
+        let title_font = self.font(self.look.titles[step], self.look.bold, Align::Left);
+        let text_font = self.font(self.look.texts[step], 400, Align::Left);
+        let (mut title_area, mut artist_area) = (layout.title, layout.artist);
+        if layout.shape == Shape::Strip {
+            // The artist follows the title, and keeps some room if the title is long.
+            let space = 8.0 * self.scale;
+            let whole = title_area.right - title_area.left;
+            let artist = self.painter.text_width(subtitle, text_font);
+            let kept = artist.min(whole * 0.35) + space;
+            let title = self.painter.text_width(title, title_font) + 1.0;
+            title_area.right = title_area.left + title.min(whole - kept);
+            artist_area.left = title_area.right + space;
+        } else if self.style() == Style::Terminal && layout.controls.is_some() {
+            let prompt = title_area;
+            title_area.left += 2.0 * MONO_WIDTH * title_font.size;
+            artist_area.left = title_area.left;
+            self.text("> ", title_font, &prompt, &self.colors.soft);
         }
-        if repeating {
-            canvas.dot(&REPEAT);
-        }
-
-        canvas.text("\u{E767}", &self.icon, &SPEAKER, &MUTED);
-        canvas.slider(&VOLUME_BAR, dragged(Control::Volume).or(state.volume));
+        self.text(title, title_font, &title_area, &self.colors.title);
+        self.text(subtitle, text_font, &artist_area, &self.colors.soft);
     }
 
-    /// Software drawing: a window this small doesn't need the memory of a GPU device.
-    fn create_canvas(&self) -> Result<Canvas> {
-        let pixels = |value: f32| (value * self.dpi / 96.0).round() as u32;
-        unsafe {
-            let target = self.factory.CreateHwndRenderTarget(
-                &D2D1_RENDER_TARGET_PROPERTIES {
-                    r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-                    dpiX: self.dpi,
-                    dpiY: self.dpi,
-                    ..Default::default()
-                },
-                &D2D1_HWND_RENDER_TARGET_PROPERTIES {
-                    hwnd: self.window,
-                    pixelSize: D2D_SIZE_U {
-                        width: pixels(WIDTH),
-                        height: pixels(HEIGHT),
-                    },
-                    ..Default::default()
-                },
-            )?;
-            // ClearType puts colored edges on the light icons.
-            target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            let brush = target.CreateSolidColorBrush(&TEXT, None)?;
-            Ok(Canvas { target, brush })
+    /// The song position. A wave is drawn later, with the moving parts.
+    fn bar(&self, area: &Rect, value: f32) {
+        let canvas = self.canvas;
+        let k = self.scale;
+        let colors = &self.colors;
+        if self.style() == Style::Terminal {
+            return self.text_bar(area, value);
         }
-    }
-}
-
-impl Canvas {
-    fn text(
-        &self,
-        text: &str,
-        format: &IDWriteTextFormat,
-        area: &D2D_RECT_F,
-        color: &D2D1_COLOR_F,
-    ) {
-        let text: Vec<u16> = text.encode_utf16().collect();
-        unsafe {
-            self.brush.SetColor(color);
-            self.target.DrawText(
-                &text,
-                format,
-                area,
-                &self.brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
-        }
-    }
-
-    fn pill(&self, area: D2D_RECT_F, color: &D2D1_COLOR_F) {
-        let radius = (area.bottom - area.top) / 2.0;
-        let shape = D2D1_ROUNDED_RECT {
-            rect: area,
-            radiusX: radius,
-            radiusY: radius,
-        };
-        unsafe {
-            self.brush.SetColor(color);
-            self.target.FillRoundedRectangle(&shape, &self.brush);
-        }
-    }
-
-    /// Without a value the slider is an empty track.
-    fn slider(&self, area: &D2D_RECT_F, value: Option<f32>) {
-        let middle = (area.top + area.bottom) / 2.0;
-        let bar = |right| rect(area.left, middle - 2.0, right, middle + 2.0);
-        self.pill(bar(area.right), &TRACK);
-        if let Some(value) = value {
-            let end = area.left + (area.right - area.left) * value;
-            if end - area.left >= 4.0 {
-                self.pill(bar(end), &TEXT);
+        match self.frame.bar {
+            Bar::Wave | Bar::Hidden => {}
+            Bar::Flat => self.flat_bar(area, value, 5.0, colors),
+            Bar::Knob => {
+                self.flat_bar(area, value, 3.0, colors);
+                self.knob(area, value, colors);
             }
-            let knob = end.clamp(area.left + 5.0, area.right - 5.0);
-            let knob = rect(knob - 5.0, middle - 5.0, knob + 5.0, middle + 5.0);
-            self.pill(knob, &TEXT);
+            Bar::Blocks => {
+                let width = area.right - area.left;
+                let middle = (area.top + area.bottom) / 2.0;
+                let (half, space) = (4.5 * k, 2.0 * k);
+                let count = (width / (7.0 * k)).floor();
+                for index in 0..count as i32 {
+                    let left = area.left + index as f32 * width / count;
+                    let right = left + width / count - space;
+                    let block = rect(left, middle - half, right, middle + half);
+                    let filled = (index as f32) < value * count;
+                    let color = if filled { &colors.fill } else { &colors.track };
+                    canvas.fill(&canvas.snapped(&block), 0.0, color);
+                }
+            }
         }
     }
 
-    fn dot(&self, area: &D2D_RECT_F) {
-        let middle = (area.left + area.right) / 2.0;
-        let bottom = area.bottom - 1.0;
-        self.pill(
-            rect(middle - 1.5, bottom - 3.0, middle + 1.5, bottom),
-            &TEXT,
-        );
-    }
-}
-
-unsafe fn text_format(
-    fonts: &IDWriteFactory,
-    font: PCWSTR,
-    size: f32,
-    weight: i32,
-    alignment: DWRITE_TEXT_ALIGNMENT,
-) -> Result<IDWriteTextFormat> {
-    unsafe {
-        let format = fonts.CreateTextFormat(
-            font,
-            None,
-            DWRITE_FONT_WEIGHT(weight),
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            size,
-            w!(""),
-        )?;
-        format.SetTextAlignment(alignment)?;
-        format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-        format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-        // Long song names end in an ellipsis.
-        let ellipsis = fonts.CreateEllipsisTrimmingSign(&format)?;
-        let trimming = DWRITE_TRIMMING {
-            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-            ..Default::default()
+    /// The terminal style builds its bars from characters.
+    fn text_bar(&self, area: &Rect, value: f32) {
+        let font = self.font(12.0, 400, Align::Left);
+        let cell = MONO_WIDTH * font.size;
+        let count = ((area.right - area.left) / cell).floor();
+        let filled = (count * value).round();
+        let write = |from: f32, text: &str, color| {
+            let left = area.left + from * cell;
+            let area = rect(left, area.top, area.right + cell, area.bottom);
+            self.text(text, font, &area, color);
         };
-        format.SetTrimming(&trimming, &ellipsis)?;
-        Ok(format)
+        let repeat = |text: &str, times: f32| text.repeat(times.max(0.0) as usize);
+        let Colors { fill, track, .. } = &self.colors;
+        match self.frame.bar {
+            Bar::Wave | Bar::Hidden => {}
+            Bar::Flat => {
+                write(0.0, &repeat("█", filled), fill);
+                write(filled, &repeat("░", count - filled), track);
+            }
+            Bar::Knob => {
+                let before = (filled - 1.0).max(0.0);
+                write(0.0, &repeat("━", before), fill);
+                write(before, "●", fill);
+                write(before + 1.0, &repeat("─", count - before - 1.0), track);
+            }
+            Bar::Blocks => {
+                let inside = count - 2.0;
+                let filled = (inside * value).round();
+                write(0.0, "[", track);
+                write(1.0, &repeat("#", filled), fill);
+                write(1.0 + filled, &repeat("-", inside - filled), track);
+                write(1.0 + inside, "]", track);
+            }
+        }
+    }
+
+    fn square(&self) -> bool {
+        matches!(self.style(), Style::Bare | Style::Terminal | Style::Pixel)
+    }
+
+    fn flat_bar(&self, area: &Rect, value: f32, thickness: f32, colors: &Colors) {
+        let thickness = thickness * self.scale;
+        let middle = (area.top + area.bottom) / 2.0;
+        let line = |right: f32, color| {
+            let line = rect(
+                area.left,
+                middle - thickness / 2.0,
+                right,
+                middle + thickness / 2.0,
+            );
+            if self.square() {
+                self.canvas.fill(&self.canvas.snapped(&line), 0.0, color);
+            } else {
+                self.canvas.fill(&line, thickness / 2.0, color);
+            }
+        };
+        line(area.right, &colors.track);
+        if value > 0.0 {
+            // Tiny values still show a dot.
+            let end = area.left + (area.right - area.left) * value;
+            line(end.max(area.left + thickness), &colors.fill);
+        }
+    }
+
+    fn knob(&self, area: &Rect, value: f32, colors: &Colors) {
+        let radius = 5.0 * self.scale;
+        let middle = (area.top + area.bottom) / 2.0;
+        let end = area.left + (area.right - area.left) * value;
+        let x = end.clamp(area.left + radius, area.right - radius);
+        let knob = rect(x - radius, middle - radius, x + radius, middle + radius);
+        if self.square() {
+            let narrow = rect(x - radius * 0.6, knob.top, x + radius * 0.6, knob.bottom);
+            let narrow = self.canvas.snapped(&narrow);
+            self.canvas.fill(&narrow, 0.0, &colors.fill);
+        } else {
+            self.canvas.fill(&knob, radius, &colors.fill);
+        }
+    }
+
+    fn controls(&self, controls: &Controls) -> Result<()> {
+        let (frame, state, k) = (self.frame, self.frame.state, self.scale);
+        if frame.bar != Bar::Hidden {
+            let elapsed = (state.duration as f64 * f64::from(frame.played())) as i64;
+            let font = |align| self.font(self.look.time, self.look.time_weight, align);
+            let soft = &self.colors.soft;
+            self.text(&clock(elapsed), font(Align::Left), &controls.elapsed, soft);
+            let length = clock(state.duration);
+            self.text(&length, font(Align::Right), &controls.length, soft);
+        }
+
+        let receiver = self.style() == Style::Receiver;
+        let colors = if receiver {
+            Colors::keys()
+        } else {
+            self.colors
+        };
+        for (area, control) in &controls.buttons {
+            let (icon, active) = match control {
+                Control::Shuffle => (Icon::Shuffle, Some(state.shuffle)),
+                Control::Previous => (Icon::Previous, None),
+                Control::PlayPause if state.playing => (Icon::Pause, None),
+                Control::PlayPause => (Icon::Play, None),
+                Control::Next => (Icon::Next, None),
+                Control::Repeat if state.repeat == Repeat::One => (Icon::RepeatOne, Some(true)),
+                Control::Repeat => (Icon::Repeat, Some(state.repeat == Repeat::All)),
+                Control::Seek | Control::Volume => continue,
+            };
+            // In a card, the play button is larger.
+            let size = (area.bottom - area.top) / 28.0;
+            if receiver {
+                self.key_cap(&grow(area, -1.5 * k))?;
+            }
+            let color = if active == Some(false) {
+                &colors.soft
+            } else {
+                &colors.ink
+            };
+            self.icon(icon, area, if receiver { 12.0 } else { 14.0 } * size, color);
+            // Brightness alone is hard to see, so active buttons also get a dot.
+            if active == Some(true) {
+                let middle = (area.left + area.right) / 2.0;
+                let bottom = area.bottom - if receiver { 5.0 } else { 1.0 } * k;
+                let half = 1.5 * k;
+                let dot = rect(middle - half, bottom - 2.0 * half, middle + half, bottom);
+                let radius = if self.square() { 0.0 } else { half };
+                self.canvas.fill(&dot, radius, &colors.ink);
+            }
+        }
+        self.icon(Icon::Speaker, &controls.speaker, 14.0, &colors.soft);
+        self.flat_bar(&controls.volume, frame.volume(), 3.0, &colors);
+        self.knob(&controls.volume, frame.volume(), &colors);
+        Ok(())
+    }
+
+    fn key_cap(&self, area: &Rect) -> Result<()> {
+        let k = self.scale;
+        let cap = rect(area.left, area.top + k, area.right, area.bottom - 1.5 * k);
+        let edge = grow(&cap, k);
+        let edge = rect(edge.left, edge.top, edge.right, edge.bottom + k);
+        self.canvas.fill(&edge, 3.0 * k, &hex(0x5d6269));
+        let face = Gradient {
+            from: (cap.left, cap.top),
+            to: (cap.left, cap.bottom),
+            stops: &[
+                (0.0, white(1.0)),
+                (0.08, hex(0xeceef0)),
+                (1.0, hex(0xb9bec4)),
+            ],
+        };
+        self.canvas.fill_gradient(&cap, 2.0 * k, &face)
+    }
+
+    fn icon(&self, icon: Icon, area: &Rect, size: f32, color: &D2D1_COLOR_F) {
+        if self.style() != Style::Pixel {
+            let font = Font::icon(size * self.scale);
+            return self.text(icon.glyph(), font, area, color);
+        }
+        // Whole pixels, so the icons stay sharp.
+        let real = self.canvas.scale;
+        let dot = (size / 7.0 * self.scale * real).round().max(1.0) / real;
+        let left = (area.left + area.right) / 2.0 - 4.0 * dot;
+        let top = (area.top + area.bottom) / 2.0 - 4.0 * dot;
+        let corner = self.canvas.snapped(&rect(left, top, left, top));
+        for (row, line) in icon.dots().iter().enumerate() {
+            for column in (0..8).filter(|column| line >> (7 - column) & 1 == 1) {
+                let left = corner.left + column as f32 * dot;
+                let top = corner.top + row as f32 * dot;
+                let area = rect(left, top, left + dot, top + dot);
+                self.canvas.fill(&area, 0.0, color);
+            }
+        }
     }
 }
 
-const fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
-    D2D_RECT_F {
-        left,
-        top,
-        right,
-        bottom,
+#[derive(Clone, Copy)]
+enum Icon {
+    Shuffle,
+    Previous,
+    Play,
+    Pause,
+    Next,
+    Repeat,
+    RepeatOne,
+    Speaker,
+}
+
+impl Icon {
+    fn glyph(self) -> &'static str {
+        match self {
+            Icon::Shuffle => "\u{E8B1}",
+            Icon::Previous => "\u{E892}",
+            Icon::Play => "\u{E768}",
+            Icon::Pause => "\u{E769}",
+            Icon::Next => "\u{E893}",
+            Icon::Repeat => "\u{E8EE}",
+            Icon::RepeatOne => "\u{E8ED}",
+            Icon::Speaker => ICON_SPEAKER,
+        }
+    }
+
+    /// Eight rows of eight dots.
+    #[rustfmt::skip]
+    fn dots(self) -> [u8; 8] {
+        match self {
+            Icon::Shuffle => [
+                0b00000010, 0b11000111, 0b00101010, 0b00010000,
+                0b00010000, 0b00101010, 0b11000111, 0b00000010,
+            ],
+            Icon::Previous => [
+                0b11000001, 0b11000111, 0b11011111, 0b11111111,
+                0b11111111, 0b11011111, 0b11000111, 0b11000001,
+            ],
+            Icon::Play => [
+                0b01100000, 0b01111000, 0b01111110, 0b01111111,
+                0b01111111, 0b01111110, 0b01111000, 0b01100000,
+            ],
+            Icon::Pause => [0b01100110; 8],
+            Icon::Next => [
+                0b10000011, 0b11100011, 0b11111011, 0b11111111,
+                0b11111111, 0b11111011, 0b11100011, 0b10000011,
+            ],
+            Icon::Repeat => [
+                0b00000100, 0b01111110, 0b10000101, 0b10000001,
+                0b10000001, 0b10100001, 0b01111110, 0b00100000,
+            ],
+            Icon::RepeatOne => [
+                0b00000100, 0b01111110, 0b10000101, 0b10011001,
+                0b10011001, 0b10100001, 0b01111110, 0b00100000,
+            ],
+            Icon::Speaker => [
+                0b00010001, 0b00110101, 0b11110011, 0b11110011,
+                0b11110011, 0b11110011, 0b00110101, 0b00010001,
+            ],
+        }
     }
 }
 
-const fn gray(level: f32) -> D2D1_COLOR_F {
-    D2D1_COLOR_F {
-        r: level,
-        g: level,
-        b: level,
-        a: 1.0,
+/// The overlay window's picture on the screen.
+pub struct View {
+    window: HWND,
+    pub painter: Painter,
+    picture: Option<Picture>,
+}
+
+impl View {
+    pub fn new(window: HWND) -> Result<Self> {
+        Ok(Self {
+            window,
+            painter: Painter::new()?,
+            picture: None,
+        })
+    }
+
+    /// `scale` is the display scaling.
+    pub fn show(&mut self, frame: &Frame, scale: f32, spot: Spot) -> Result<()> {
+        let size = real_size(frame.layout, scale);
+        // On an error the picture is dropped, and the next frame makes a new one.
+        let mut picture = match self.picture.take() {
+            Some(old) if old.canvas.size == size && old.canvas.scale == scale => old,
+            _ => Picture::new(&self.painter, frame.layout, scale)?,
+        };
+        let changed = picture.draw(&self.painter, frame)?;
+        unsafe {
+            UpdateLayeredWindowIndirect(
+                self.window,
+                &UPDATELAYEREDWINDOWINFO {
+                    cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+                    pptDst: &POINT {
+                        x: spot.x,
+                        y: spot.y,
+                    },
+                    psize: &size,
+                    hdcSrc: picture.canvas.surface.dc,
+                    pptSrc: &POINT::default(),
+                    pblend: &BLENDFUNCTION {
+                        BlendOp: AC_SRC_OVER as u8,
+                        SourceConstantAlpha: (spot.opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
+                        AlphaFormat: AC_SRC_ALPHA as u8,
+                        ..Default::default()
+                    },
+                    dwFlags: ULW_ALPHA,
+                    prcDirty: &changed,
+                    ..Default::default()
+                },
+            )
+            .ok()?;
+        }
+        self.picture = Some(picture);
+        Ok(())
     }
 }
 
@@ -343,20 +872,118 @@ fn clock(ticks: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::{Kind, Options, SHAPES, Size};
+    use crate::style::STYLES;
 
+    /// Draws every style in every shape, to look at them all at once:
+    /// `TACET_SHEET=sheet.bmp cargo test -- --ignored`
+    /// `TACET_BAR` and `TACET_SIZE` (like 500x200) change what is drawn.
     #[test]
-    fn finds_controls() {
-        assert_eq!(control_at(92.0, 94.0), Some(Control::PlayPause));
-        assert_eq!(control_at(170.0, 62.0), Some(Control::Seek));
-        assert_eq!(control_at(20.0, 20.0), None);
-    }
-
-    #[test]
-    fn sliders_stop_at_their_ends() {
-        assert_eq!(slider_value(Control::Seek, 170.0), Some(0.5));
-        assert_eq!(slider_value(Control::Volume, -50.0), Some(0.0));
-        assert_eq!(slider_value(Control::Volume, 900.0), Some(1.0));
-        assert_eq!(slider_value(Control::Next, 120.0), None);
+    #[ignore = "writes a picture to look at"]
+    fn sheet() {
+        const SCALE: f32 = 2.0;
+        const WIDTH: usize = 2560;
+        let path = std::env::var("TACET_SHEET").expect("TACET_SHEET is the file to write");
+        let bar = std::env::var("TACET_BAR").unwrap_or_default();
+        let bar = crate::settings::BARS.iter().find(|(name, _)| *name == bar);
+        let bar = bar.map_or(Bar::Wave, |(_, bar)| *bar);
+        let size = std::env::var("TACET_SIZE").ok().map(|size| {
+            let (width, height) = size.split_once('x').unwrap();
+            Size {
+                width: width.parse().unwrap(),
+                height: height.parse().unwrap(),
+            }
+        });
+        let mut state = State::default();
+        state.connected = true;
+        state.title = "Last Night Bus Out of Harbour Street".to_owned();
+        state.artist = "The Long Weekend".to_owned();
+        state.shuffle = true;
+        state.volume = Some(0.6);
+        state.duration = 214 * SECOND;
+        state.cover = Some(Arc::new(Cover::example()));
+        let painter = Painter::new().unwrap();
+        let mut sheet: Vec<Pixel> = Vec::new();
+        for (_, style) in STYLES {
+            let sizes: Vec<Size> = match size {
+                Some(size) => vec![
+                    size,
+                    Size {
+                        width: size.height,
+                        height: size.width,
+                    },
+                ],
+                None => SHAPES.iter().map(|(_, shape)| shape.size(style)).collect(),
+            };
+            let height = sizes.iter().map(|size| size.height).fold(0.0, f32::max);
+            let height = ((height + 16.0) * SCALE) as usize;
+            let start = sheet.len() / WIDTH;
+            // Light and dark, like a game.
+            sheet.extend((0..height * WIDTH).map(|at| {
+                match (at % WIDTH / 90 + at / WIDTH / 90) % 3 {
+                    0 => [224, 207, 169, 255],
+                    1 => [100, 140, 190, 255],
+                    _ => [60, 44, 30, 255],
+                }
+            }));
+            let mut left = 16;
+            for size in sizes {
+                let options = Options {
+                    kind: Kind::Popup,
+                    style,
+                    bar,
+                    long: false,
+                };
+                let layout = Layout::new(options, size);
+                let mut picture = Picture::new(&painter, &layout, SCALE).unwrap();
+                let frame = Frame {
+                    layout: &layout,
+                    state: &state,
+                    bar,
+                    dragging: Some((Control::Seek, 0.4)),
+                    show_volume: false,
+                    phase: 0.0,
+                    spin: 0.5,
+                    blurred: false,
+                    only_moving: false,
+                };
+                picture.draw(&painter, &frame).unwrap();
+                let width = picture.canvas.size.cx as usize;
+                let rows = picture.canvas.surface.pixels().chunks_exact(width);
+                for (row, pixels) in rows.enumerate() {
+                    for (column, new) in pixels.iter().enumerate() {
+                        let at = (start + 16 + row) * WIDTH + left + column;
+                        let old = &mut sheet[at];
+                        for (old, new) in old.iter_mut().zip(new) {
+                            *old = new
+                                + (u32::from(*old) * (255 - pixels[column][3] as u32) / 255) as u8;
+                        }
+                    }
+                }
+                left += width + 16;
+            }
+        }
+        let height = sheet.len() / WIDTH;
+        let mut file = b"BM".to_vec();
+        for number in [
+            (54 + sheet.len() * 4) as i32,
+            0,
+            54,
+            40,
+            WIDTH as i32,
+            -(height as i32),
+            1 | 32 << 16,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ] {
+            file.extend(number.to_le_bytes());
+        }
+        file.extend(sheet.iter().flatten());
+        std::fs::write(path, file).unwrap();
     }
 
     #[test]

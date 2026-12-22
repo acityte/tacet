@@ -1,11 +1,16 @@
-//! Hotkeys, read from `%APPDATA%\Tacet\settings.txt`.
+//! Hotkeys and looks, kept in `%APPDATA%\Tacet\settings.txt`.
 
+use std::fmt;
 use std::path::PathBuf;
 use std::{env, fs, io};
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_SHIFT,
 };
+
+use crate::layout::{Shape, Size};
+use crate::place::Place;
+use crate::style::{STYLES, Style};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -21,21 +26,41 @@ pub enum Action {
     Repeat,
 }
 
-const ACTIONS: [(&str, Action); 10] = [
-    ("toggle_overlay", Action::ToggleOverlay),
-    ("play_pause", Action::PlayPause),
-    ("next", Action::Next),
-    ("previous", Action::Previous),
-    ("seek_forward", Action::SeekForward),
-    ("seek_back", Action::SeekBack),
-    ("volume_up", Action::VolumeUp),
-    ("volume_down", Action::VolumeDown),
-    ("shuffle", Action::Shuffle),
-    ("repeat", Action::Repeat),
+/// Name in the file, name in the settings window, and the action.
+pub const ACTIONS: [(&str, &str, Action); 10] = [
+    ("toggle_overlay", "Show or hide", Action::ToggleOverlay),
+    ("play_pause", "Play or pause", Action::PlayPause),
+    ("next", "Next song", Action::Next),
+    ("previous", "Previous song", Action::Previous),
+    ("volume_up", "Volume up", Action::VolumeUp),
+    ("volume_down", "Volume down", Action::VolumeDown),
+    ("seek_forward", "Forward 10 seconds", Action::SeekForward),
+    ("seek_back", "Back 10 seconds", Action::SeekBack),
+    ("shuffle", "Shuffle", Action::Shuffle),
+    ("repeat", "Repeat", Action::Repeat),
+];
+
+/// How the song position is drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Bar {
+    #[default]
+    Wave,
+    Flat,
+    Knob,
+    Blocks,
+    Hidden,
+}
+
+pub const BARS: [(&str, Bar); 5] = [
+    ("Wave", Bar::Wave),
+    ("Flat", Bar::Flat),
+    ("Knob", Bar::Knob),
+    ("Blocks", Bar::Blocks),
+    ("Hidden", Bar::Hidden),
 ];
 
 const DEFAULTS: &str = "\
-# Tacet hotkeys. Restart Tacet after you change this file.
+# Tacet settings. Restart Tacet after you change this file.
 #
 # Combine Ctrl, Alt or Shift with a key, or write none to turn a hotkey off.
 # Keys: A-Z, 0-9, F1-F11, F13-F24, Numpad0-Numpad9, Comma, Period, Minus, Plus,
@@ -54,16 +79,142 @@ shuffle = none
 repeat = none
 ";
 
+/// Each one is added to files from before it existed.
+const LOOK_DEFAULTS: [(&str, &str); 8] = [
+    (
+        "style",
+        "
+# tint, glass, split, bare, receiver, terminal, record or pixel
+style = tint
+",
+    ),
+    (
+        "bar",
+        "
+# Song position: wave, flat, knob, blocks or hidden
+bar = wave
+",
+    ),
+    (
+        "popup_size",
+        "
+# Width and height. Easier to change by dragging the edges of the overlay.
+popup_size = 270x66
+",
+    ),
+    ("controls_size", "controls_size = 340x116\n"),
+    (
+        "position",
+        "
+# Across and down the screen, from 0 to 1. Easier to change by dragging the overlay.
+position = 1, 0
+",
+    ),
+    ("screen", "screen = main\n"),
+    (
+        "popup_seconds",
+        "
+# Seconds the overlay stays up after a new song or a hotkey, from 1 to 60.
+# Write none to only show it with toggle_overlay.
+popup_seconds = 4
+",
+    ),
+    (
+        "animations",
+        "
+# Moving wave and fades: on or off
+animations = on
+",
+    ),
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hotkey {
     pub modifiers: HOT_KEY_MODIFIERS,
     pub key: u32,
 }
 
-#[derive(Debug, Default)]
+impl Hotkey {
+    /// Refuses keys that would get in the way of other programs.
+    pub fn new(modifiers: HOT_KEY_MODIFIERS, key: u32) -> Result<Self, &'static str> {
+        const F4: u32 = 0x73;
+        let is_function_key = matches!(key, 0x70..=0x87);
+        if key_name(key).is_none() {
+            return Err("that key can't be a hotkey");
+        }
+        if !is_function_key && !modifiers.contains(MOD_CONTROL) && !modifiers.contains(MOD_ALT) {
+            return Err("needs Ctrl or Alt");
+        }
+        if key == F4 && modifiers == MOD_ALT {
+            return Err("Alt+F4 closes windows");
+        }
+        Ok(Self { modifiers, key })
+    }
+
+    fn parse(text: &str) -> Result<Self, String> {
+        let mut modifiers = HOT_KEY_MODIFIERS(0);
+        let mut key = None;
+        for part in text.split('+').map(str::trim) {
+            match part.to_ascii_lowercase().as_str() {
+                "ctrl" => modifiers |= MOD_CONTROL,
+                "alt" => modifiers |= MOD_ALT,
+                "shift" => modifiers |= MOD_SHIFT,
+                _ if key.is_some() => return Err(format!("{text} has more than one key")),
+                name => key = Some(key_code(name).ok_or(format!("unknown key in {text}"))?),
+            }
+        }
+        let key = key.ok_or(format!("{text} has no key"))?;
+        Self::new(modifiers, key).map_err(|reason| format!("{text}: {reason}"))
+    }
+}
+
+impl fmt::Display for Hotkey {
+    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        for (modifier, name) in [
+            (MOD_CONTROL, "Ctrl"),
+            (MOD_ALT, "Alt"),
+            (MOD_SHIFT, "Shift"),
+        ] {
+            if self.modifiers.contains(modifier) {
+                write!(formatter, "{name}+")?;
+            }
+        }
+        formatter.write_str(&key_name(self.key).unwrap_or_default())
+    }
+}
+
+#[derive(Debug)]
 pub struct Settings {
-    pub hotkeys: Vec<(Action, String, Hotkey)>,
+    pub style: Style,
+    pub bar: Bar,
+    pub popup_size: Size,
+    pub controls_size: Size,
+    pub place: Place,
+    /// `None` is the main screen.
+    pub screen: Option<String>,
+    /// `None` turns the pop-up off.
+    pub popup_seconds: Option<u32>,
+    pub animations: bool,
+    /// In the order of `ACTIONS`.
+    pub hotkeys: [Option<Hotkey>; ACTIONS.len()],
     pub problems: Vec<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            style: Style::default(),
+            bar: Bar::default(),
+            popup_size: Shape::Compact.size(Style::default()),
+            controls_size: Shape::Standard.size(Style::default()),
+            place: Place::default(),
+            screen: None,
+            popup_seconds: Some(4),
+            animations: true,
+            hotkeys: [None; ACTIONS.len()],
+            problems: Vec::new(),
+        }
+    }
 }
 
 /// Reads the settings file, and creates it on the first run.
@@ -80,18 +231,63 @@ pub fn load() -> Settings {
     }
 }
 
-fn read_or_create() -> io::Result<String> {
+/// Changes these values in the file, and leaves everything else in it as it is.
+pub fn save(values: &[(&str, String)]) -> io::Result<()> {
+    let mut text = read_or_create()?;
+    for (name, value) in values {
+        text = with_value(&text, name, value);
+    }
+    fs::write(folder()?.join("settings.txt"), text)
+}
+
+fn folder() -> io::Result<PathBuf> {
     let folder = env::var_os("APPDATA").ok_or(io::ErrorKind::NotFound)?;
-    let folder = PathBuf::from(folder).join("Tacet");
+    Ok(PathBuf::from(folder).join("Tacet"))
+}
+
+fn read_or_create() -> io::Result<String> {
+    let folder = folder()?;
     let path = folder.join("settings.txt");
     match fs::read_to_string(&path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             fs::create_dir_all(&folder)?;
-            fs::write(&path, DEFAULTS)?;
-            Ok(DEFAULTS.to_owned())
+            let text = format!("{DEFAULTS}{}", missing_look(""));
+            fs::write(&path, &text)?;
+            Ok(text)
+        }
+        Ok(text) if !missing_look(&text).is_empty() => {
+            let text = format!("{}\n{}", text.trim_end(), missing_look(&text));
+            fs::write(&path, &text)?;
+            Ok(text)
         }
         result => result,
     }
+}
+
+/// The name in a `name = value` line.
+fn name_of(line: &str) -> Option<&str> {
+    let (name, _) = line.split_once('=')?;
+    Some(name.trim_start_matches('\u{feff}').trim())
+}
+
+/// The look settings that `text` doesn't have yet.
+fn missing_look(text: &str) -> String {
+    LOOK_DEFAULTS
+        .iter()
+        .filter(|(name, _)| !text.lines().any(|line| name_of(line) == Some(name)))
+        .map(|(_, lines)| *lines)
+        .collect()
+}
+
+fn with_value(text: &str, name: &str, value: &str) -> String {
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let new = format!("{name} = {value}");
+    // If a name is there twice, the last one counts.
+    match lines.iter().rposition(|line| name_of(line) == Some(name)) {
+        Some(index) => lines[index] = new,
+        None => lines.push(new),
+    }
+    lines.join("\n") + "\n"
 }
 
 fn parse(text: &str) -> Settings {
@@ -101,47 +297,107 @@ fn parse(text: &str) -> Settings {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let Some((name, value)) = line.split_once('=') else {
-            settings.problems.push(format!("Not understood: {line}"));
-            continue;
+        let result = match line.split_once('=') {
+            Some((name, value)) => settings.set(name.trim(), value.trim()),
+            None => Err(format!("Not understood: {line}")),
         };
-        let (name, value) = (name.trim(), value.trim());
-        let Some(&(_, action)) = ACTIONS.iter().find(|(known, _)| *known == name) else {
-            settings.problems.push(format!("Unknown setting: {name}"));
-            continue;
-        };
-        if value.eq_ignore_ascii_case("none") {
-            continue;
-        }
-        match parse_hotkey(value) {
-            Ok(hotkey) => settings.hotkeys.push((action, value.to_owned(), hotkey)),
-            Err(reason) => settings.problems.push(format!("{name}: {reason}")),
+        if let Err(problem) = result {
+            settings.problems.push(problem);
         }
     }
     settings
 }
 
-fn parse_hotkey(text: &str) -> Result<Hotkey, String> {
-    let mut modifiers = HOT_KEY_MODIFIERS(0);
-    let mut key = None;
-    for part in text.split('+').map(|part| part.trim().to_ascii_lowercase()) {
-        match part.as_str() {
-            "ctrl" => modifiers |= MOD_CONTROL,
-            "alt" => modifiers |= MOD_ALT,
-            "shift" => modifiers |= MOD_SHIFT,
-            _ if key.is_some() => return Err(format!("{text} has more than one key")),
-            name => key = Some(key_code(name).ok_or(format!("unknown key in {text}"))?),
+impl Settings {
+    fn set(&mut self, name: &str, value: &str) -> Result<(), String> {
+        let is_none = value.eq_ignore_ascii_case("none");
+        let unknown = |wanted: &str| format!("{name}: {value} is not {wanted}");
+        match name {
+            "style" => self.style = named(&STYLES, value).ok_or(unknown("a style"))?,
+            "bar" => self.bar = named(&BARS, value).ok_or(unknown("a type of bar"))?,
+            "popup_size" => self.popup_size = parse_size(value).ok_or(unknown("a size"))?,
+            "controls_size" => self.controls_size = parse_size(value).ok_or(unknown("a size"))?,
+            "position" => {
+                let (x, y) = parse_pair(value, ',').ok_or(unknown("a position"))?;
+                self.place = Place { x, y };
+            }
+            "screen" => {
+                self.screen = (!value.eq_ignore_ascii_case("main")).then(|| value.to_owned());
+            }
+            "popup_seconds" if is_none => self.popup_seconds = None,
+            "popup_seconds" => {
+                let seconds = value
+                    .parse()
+                    .ok()
+                    .filter(|seconds| (1..=60).contains(seconds));
+                self.popup_seconds = Some(seconds.ok_or(unknown("from 1 to 60"))?);
+            }
+            "animations" => {
+                let switch = [("on", true), ("off", false)];
+                self.animations = named(&switch, value).ok_or(unknown("on or off"))?;
+            }
+            _ => {
+                let index = ACTIONS
+                    .iter()
+                    .position(|(known, ..)| *known == name)
+                    .ok_or(format!("Unknown setting: {name}"))?;
+                self.hotkeys[index] = if is_none {
+                    None
+                } else {
+                    Some(Hotkey::parse(value).map_err(|reason| format!("{name}: {reason}"))?)
+                };
+            }
         }
+        Ok(())
     }
-    let key = key.ok_or(format!("{text} has no key"))?;
-
-    // A bare typing key would stop working in every other program.
-    let is_function_key = matches!(key, 0x70..=0x87);
-    if !is_function_key && !modifiers.contains(MOD_CONTROL) && !modifiers.contains(MOD_ALT) {
-        return Err(format!("{text} needs Ctrl or Alt"));
-    }
-    Ok(Hotkey { modifiers, key })
 }
+
+fn named<T: Copy>(list: &[(&str, T)], wanted: &str) -> Option<T> {
+    list.iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
+        .map(|(_, value)| *value)
+}
+
+/// The name of a style or bar, as it goes in the file.
+pub fn name_in<T: PartialEq>(list: &[(&str, T)], wanted: T) -> String {
+    list.iter()
+        .find(|(_, value)| *value == wanted)
+        .map(|(name, _)| name.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn parse_pair(text: &str, between: char) -> Option<(f32, f32)> {
+    let (first, second) = text.split_once(between)?;
+    let number = |text: &str| {
+        let number: f32 = text.trim().parse().ok()?;
+        number.is_finite().then_some(number)
+    };
+    Some((number(first)?, number(second)?))
+}
+
+fn parse_size(text: &str) -> Option<Size> {
+    let (width, height) = parse_pair(text, 'x')?;
+    (width > 0.0 && height > 0.0).then_some(Size { width, height })
+}
+
+/// Names of keys that aren't a letter, a digit, an F key or on the numpad.
+const NAMED_KEYS: [(&str, u32); 15] = [
+    ("Space", 0x20),
+    ("PageUp", 0x21),
+    ("PageDown", 0x22),
+    ("End", 0x23),
+    ("Home", 0x24),
+    ("Left", 0x25),
+    ("Up", 0x26),
+    ("Right", 0x27),
+    ("Down", 0x28),
+    ("Insert", 0x2D),
+    ("Delete", 0x2E),
+    ("Plus", 0xBB),
+    ("Comma", 0xBC),
+    ("Minus", 0xBD),
+    ("Period", 0xBE),
+];
 
 /// Windows virtual-key code for a lowercase key name.
 fn key_code(name: &str) -> Option<u32> {
@@ -157,23 +413,18 @@ fn key_code(name: &str) -> Option<u32> {
         // Windows reserves F12 for debuggers.
         return (matches!(number, 1..=24) && number != 12).then_some(0x6F + number);
     }
-    Some(match name {
-        "space" => 0x20,
-        "pageup" => 0x21,
-        "pagedown" => 0x22,
-        "end" => 0x23,
-        "home" => 0x24,
-        "left" => 0x25,
-        "up" => 0x26,
-        "right" => 0x27,
-        "down" => 0x28,
-        "insert" => 0x2D,
-        "delete" => 0x2E,
-        "plus" => 0xBB,
-        "comma" => 0xBC,
-        "minus" => 0xBD,
-        "period" => 0xBE,
-        _ => return None,
+    named(&NAMED_KEYS, name)
+}
+
+fn key_name(key: u32) -> Option<String> {
+    Some(match key {
+        0x30..=0x39 | 0x41..=0x5A => char::from(key as u8).to_string(),
+        0x60..=0x69 => format!("Numpad{}", key - 0x60),
+        0x70..=0x87 if key != 0x7B => format!("F{}", key - 0x6F),
+        _ => {
+            let (name, _) = NAMED_KEYS.iter().find(|(_, code)| *code == key)?;
+            (*name).to_owned()
+        }
     })
 }
 
@@ -181,23 +432,82 @@ fn key_code(name: &str) -> Option<u32> {
 mod tests {
     use super::*;
 
+    fn index(action: Action) -> usize {
+        ACTIONS
+            .iter()
+            .position(|(.., other)| *other == action)
+            .unwrap()
+    }
+
     #[test]
     fn defaults_are_valid_and_cover_every_action() {
         let settings = parse(DEFAULTS);
         assert!(settings.problems.is_empty(), "{:?}", settings.problems);
-        assert_eq!(settings.hotkeys.len(), 6);
-        for (name, _) in ACTIONS {
+        assert_eq!(settings.hotkeys.iter().flatten().count(), 6);
+        for (name, ..) in ACTIONS {
             assert!(DEFAULTS.contains(&format!("\n{name} = ")), "{name}");
         }
     }
 
     #[test]
-    fn reads_modifiers_and_keys() {
-        let hotkey = parse_hotkey("ctrl + Shift+F13").unwrap();
+    fn reads_the_look() {
+        let defaults = Settings::default();
+        let settings = parse(&missing_look(""));
+        assert!(settings.problems.is_empty(), "{:?}", settings.problems);
+        assert_eq!(settings.style, defaults.style);
+        assert_eq!(settings.bar, defaults.bar);
+        assert_eq!(settings.popup_size, defaults.popup_size);
+        assert_eq!(settings.controls_size, defaults.controls_size);
+        assert_eq!(settings.place, defaults.place);
+        assert_eq!(settings.screen, defaults.screen);
+        assert_eq!(settings.popup_seconds, defaults.popup_seconds);
+        assert_eq!(settings.animations, defaults.animations);
+
+        let settings = parse(
+            "style = Pixel\nbar = Blocks\npopup_size = 300 x 80\nposition = 0.5, 0.25\n\
+             screen = \\\\.\\DISPLAY2\npopup_seconds = none\nanimations = Off",
+        );
+        assert!(settings.problems.is_empty(), "{:?}", settings.problems);
+        assert_eq!(settings.style, Style::Pixel);
+        assert_eq!(settings.bar, Bar::Blocks);
+        assert_eq!(settings.popup_size.width, 300.0);
+        assert_eq!(settings.place, Place { x: 0.5, y: 0.25 });
+        assert_eq!(settings.screen.as_deref(), Some("\\\\.\\DISPLAY2"));
+        assert_eq!(settings.popup_seconds, None);
+        assert!(!settings.animations);
+
+        let bad = "style = x\nbar = x\npopup_size = 0x9\nposition = NaN, 0\npopup_seconds = 0\nanimations = x";
+        assert_eq!(parse(bad).problems.len(), 6);
+    }
+
+    #[test]
+    fn only_missing_look_settings_are_added() {
+        assert_eq!(missing_look(DEFAULTS), missing_look(""));
+        assert_eq!(missing_look(&missing_look("")), "");
+        let added = missing_look("bar = flat\npopup_seconds = 9");
+        assert!(added.contains("animations = on") && !added.contains("bar ="));
+    }
+
+    #[test]
+    fn saving_keeps_the_rest_of_the_file() {
+        let text = "\u{feff}# next = Alt+X\r\nnext = Alt+N\r\nodd line\r\nnext = Alt+M\r\n";
+        let text = with_value(text, "next", "none");
+        assert_eq!(
+            text,
+            "\u{feff}# next = Alt+X\nnext = Alt+N\nodd line\nnext = none\n"
+        );
+        assert_eq!(parse(&text).hotkeys[index(Action::Next)], None);
+        assert!(with_value(&text, "bar", "flat").ends_with("next = none\nbar = flat\n"));
+    }
+
+    #[test]
+    fn reads_and_writes_hotkeys() {
+        let hotkey = Hotkey::parse("ctrl + Shift+F13").unwrap();
         assert_eq!(hotkey.modifiers, MOD_CONTROL | MOD_SHIFT);
         assert_eq!(hotkey.key, 0x7C);
-        assert_eq!(parse_hotkey("Alt+Numpad9").unwrap().key, 0x69);
-        assert!(parse_hotkey("F5").is_ok());
+        for text in ["Ctrl+Shift+F13", "Alt+Numpad9", "F5", "Alt+Plus", "Alt+Q"] {
+            assert_eq!(Hotkey::parse(text).unwrap().to_string(), text);
+        }
     }
 
     #[test]
@@ -208,19 +518,20 @@ mod tests {
             "Alt",
             "Alt+",
             "Alt+P+O",
+            "Alt+F4",
             "Alt+F12",
             "Alt+F25",
             "Alt+Bogus",
         ] {
-            assert!(parse_hotkey(text).is_err(), "{text}");
+            assert!(Hotkey::parse(text).is_err(), "{text}");
         }
     }
 
     #[test]
     fn one_bad_line_does_not_drop_the_others() {
         let settings = parse("\u{feff}next = Alt+N\nbogus = Alt+B\nprevious = B\nshuffle = none");
-        assert_eq!(settings.hotkeys.len(), 1);
-        assert_eq!(settings.hotkeys[0].0, Action::Next);
+        assert!(settings.hotkeys[index(Action::Next)].is_some());
+        assert_eq!(settings.hotkeys.iter().flatten().count(), 1);
         assert_eq!(settings.problems.len(), 2);
     }
 }
