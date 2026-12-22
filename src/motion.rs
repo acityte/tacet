@@ -59,16 +59,28 @@ pub enum WaveLook {
 
 pub struct Wave {
     pub look: WaveLook,
-    /// Radians.
+    /// Radians. The wave flows to the left as it goes up.
     pub phase: f32,
+    /// Height of the wave, from 0 (a flat line) to 1.
+    pub swell: f32,
     /// Real pixels per pixel at normal size.
     pub scale: f32,
 }
 
+/// Pixels per radian, at normal size.
+const STRETCH: f32 = 3.4;
+
 impl Wave {
-    /// One wave over the whole width. Only the color shows how much was `played`, from 0 to 1.
+    /// A wave up to how much was `played`, from 0 to 1. After that it calms down to a line.
     pub fn draw(&self, piece: &mut Piece, played: f32, fill: &D2D1_COLOR_F, track: &D2D1_COLOR_F) {
         let (width, height) = (piece.width as f32, piece.height() as f32);
+        // Early in a song some of the rest is wavy too, or there would be nothing to see.
+        let calm = width
+            * if played < 0.6 {
+                0.2 + played * 2.0 / 3.0
+            } else {
+                played
+            };
         match self.look {
             WaveLook::Line | WaveLook::Outlined => {
                 let radius = 1.3 * self.scale;
@@ -82,16 +94,16 @@ impl Wave {
                 let (start, end) = (edge, width - edge);
                 let middle = start + (end - start) * played;
                 if outlined {
-                    self.line(piece, start, end, edge, &black(0.5));
+                    self.line(piece, (start, end), calm, edge, &black(0.5));
                 }
-                self.line(piece, middle, end, radius, track);
-                self.line(piece, start, middle, radius, fill);
+                self.line(piece, (middle, end), calm, radius, track);
+                self.line(piece, (start, middle), calm, radius, fill);
             }
             WaveLook::Dots(size) => {
                 let size = size.round().max(1.0);
                 for index in 0..(width / size) as usize {
                     let left = index as f32 * size;
-                    let y = height / 2.0 + self.offset(left + size / 2.0);
+                    let y = height / 2.0 + self.offset(left + size / 2.0, calm);
                     let top = ((y - size / 2.0) / size).round() * size;
                     let color = if left < width * played { fill } else { track };
                     piece.fill(left, top, left + size, top + size, color);
@@ -101,10 +113,11 @@ impl Wave {
                 let count = (width / size).floor();
                 for index in 0..count as usize {
                     // Text blocks only come in eighths of a line.
-                    let wave = (index as f32 * 0.9 - self.phase).sin();
-                    let level = (3.5 + 2.0 * wave).round() / 8.0;
-                    let filled = (index as f32) < count * played;
+                    let wave = (index as f32 * 0.9 + self.phase).sin();
                     let left = index as f32 * size;
+                    let level = 1.0 + (2.5 + 2.0 * wave) * self.strength(left, calm);
+                    let level = level.round() / 8.0;
+                    let filled = (index as f32) < count * played;
                     let top = height - level * height;
                     let color = if filled { fill } else { track };
                     piece.fill(left, top, left + size, height, color);
@@ -113,13 +126,27 @@ impl Wave {
         }
     }
 
+    /// How high the wave is at `x`, from 0 to 1. It fades around `calm`.
+    fn strength(&self, x: f32, calm: f32) -> f32 {
+        let fade = 1.5 * TAU * STRETCH * self.scale;
+        self.swell * ((calm - x) / fade + 0.5).clamp(0.0, 1.0)
+    }
+
     /// How far below the middle the wave is.
-    fn offset(&self, x: f32) -> f32 {
-        3.6 * self.scale * (x / (3.4 * self.scale) - self.phase).sin()
+    fn offset(&self, x: f32, calm: f32) -> f32 {
+        let wave = (x / (STRETCH * self.scale) + self.phase).sin();
+        3.6 * self.scale * wave * self.strength(x, calm)
     }
 
     /// The wave from `from` to `to`, with round ends.
-    fn line(&self, piece: &mut Piece, from: f32, to: f32, radius: f32, color: &D2D1_COLOR_F) {
+    fn line(
+        &self,
+        piece: &mut Piece,
+        (from, to): (f32, f32),
+        calm: f32,
+        radius: f32,
+        color: &D2D1_COLOR_F,
+    ) {
         const STEP: f32 = 0.25;
         if to < from {
             return;
@@ -128,7 +155,7 @@ impl Wave {
         let points: Vec<(f32, f32)> = (0..=((to - from) / STEP) as i32)
             .map(|step| {
                 let x = from + step as f32 * STEP;
-                (x, middle + self.offset(x))
+                (x, middle + self.offset(x, calm))
             })
             .collect();
         let reach = radius + 0.5;
@@ -274,6 +301,7 @@ mod tests {
             let wave = Wave {
                 look,
                 phase: 0.0,
+                swell: 1.0,
                 scale: 1.0,
             };
             let mut piece = Piece {
@@ -290,6 +318,29 @@ mod tests {
             assert_eq!(count(55..100, 0), 0, "{look:?}");
             assert!(count(55..100, 2) > 40, "{look:?}");
         }
+    }
+
+    #[test]
+    fn wave_flows_left_and_calms_down() {
+        let wave = |phase, swell| Wave {
+            look: WaveLook::Line,
+            phase,
+            swell,
+            scale: 1.0,
+        };
+        // What is at 20 now was a bit to the right before.
+        let (before, after) = (wave(0.0, 1.0), wave(0.5, 1.0));
+        let moved = 0.5 * STRETCH;
+        assert!((after.offset(20.0, 200.0) - before.offset(20.0 + moved, 200.0)).abs() < 0.001);
+
+        let highest = |wave: &Wave, columns: std::ops::Range<i32>| {
+            columns
+                .map(|x| wave.offset(x as f32, 100.0).abs())
+                .fold(0.0, f32::max)
+        };
+        assert!(highest(&before, 0..80) > 3.5);
+        assert_eq!(highest(&before, 120..200), 0.0);
+        assert_eq!(highest(&wave(0.0, 0.0), 0..200), 0.0);
     }
 
     #[test]

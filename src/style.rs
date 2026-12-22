@@ -193,6 +193,17 @@ pub struct Colors {
 }
 
 impl Colors {
+    pub fn faded(self, opacity: f32) -> Self {
+        let fade = |color| faded(color, opacity);
+        Self {
+            title: fade(self.title),
+            ink: fade(self.ink),
+            soft: fade(self.soft),
+            track: fade(self.track),
+            fill: fade(self.fill),
+        }
+    }
+
     /// For the silver front of the receiver.
     pub fn keys() -> Self {
         Self {
@@ -202,6 +213,13 @@ impl Colors {
             track: hex(0x6d7278),
             fill: hex(0x22262a),
         }
+    }
+}
+
+pub const fn faded(color: D2D1_COLOR_F, opacity: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        a: color.a * opacity,
+        ..color
     }
 }
 

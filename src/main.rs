@@ -32,16 +32,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
-    DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetWindowThreadProcessId, HICON,
-    HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
-    KillTimer, LoadCursorW, MA_NOACTIVATE, MB_ICONWARNING, MSG, MessageBoxW, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_HIDE, SW_SHOWNORMAL,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor, SetTimer, SetWindowPos,
-    ShowWindow, WM_APP, WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE,
-    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, FindWindowW,
+    GetCursorPos, GetMessageW, HICON, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_SIZENESW, IDC_SIZENS,
+    IDC_SIZENWSE, IDC_SIZEWE, KillTimer, LoadCursorW, MA_NOACTIVATE, MB_ICONWARNING, MSG,
+    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_HIDE,
+    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor,
+    SetTimer, SetWindowPos, ShowWindow, WM_APP, WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
@@ -51,14 +50,14 @@ use paint::Painter;
 use panel::{Change, Info, Panel, Press as PanelPress};
 use place::{Place, Screen};
 use player::{Command, Player, SECOND, State, WM_PLAYER_CHANGED};
-use settings::{ACTIONS, Action, BARS, Settings};
+use settings::{ACTIONS, Action, BARS, KINDS, SWITCH, Settings};
 use style::{STYLES, Style};
 use tray::{Choice, WM_TRAY};
 use view::{Frame, Spot, View, real_size};
 
 const CLASS: PCWSTR = w!("TacetOverlay");
 /// Sent by a second copy before it stops.
-const WM_OPEN_SETTINGS: u32 = WM_APP + 3;
+const WM_SHOW_OVERLAY: u32 = WM_APP + 3;
 
 const VOLUME_STEP: f32 = 0.05;
 /// Seconds.
@@ -69,10 +68,15 @@ const FRAME_TIMER: usize = 1;
 const CLOCK_STEP: Duration = Duration::from_millis(500);
 const FADE_IN: Duration = Duration::from_millis(200);
 const FADE_OUT: Duration = Duration::from_millis(280);
+/// How long it takes to change size.
+const GROW: Duration = Duration::from_millis(300);
 /// How far the overlay slides while it fades in.
 const SLIDE: f32 = 14.0;
 /// Radians per second.
 const WAVE_SPEED: f32 = 10.0;
+/// The wave rises when a song starts, and goes flat when it pauses.
+const RISE: Duration = Duration::from_millis(800);
+const CALM: Duration = Duration::from_millis(550);
 /// As fast as a record really turns.
 const DISC_SPEED: f32 = TAU / 1.8;
 
@@ -100,16 +104,24 @@ struct App {
 
     /// What the held mouse button is doing.
     press: Option<Press>,
+    menu_open: bool,
     kind: Kind,
     /// Where the overlay is going. `opacity` follows it.
     shown: bool,
     opacity: f32,
+    /// What it changes size from, and how far it is, from 0 to 1.
+    growth: Option<(Layout, f32)>,
+    /// The last layout on the screen.
+    drawn: Option<Layout>,
     /// When the pop-up goes away by itself.
     hide_at: Option<Instant>,
-    show_volume: bool,
+    /// Until when the pop-up shows the volume. A pop-up that closes keeps showing it.
+    show_volume: Option<Instant>,
     /// Title and artist, to notice a new song.
     song: (String, String),
     phase: f32,
+    /// Height of the wave, from 0 to 1.
+    swell: f32,
     spin: f32,
     spot: Spot,
     last_frame: Instant,
@@ -180,6 +192,10 @@ struct Next {
     visible: bool,
     /// Whether to put the overlay back on top.
     raise: bool,
+    /// The window it goes below. Usually none.
+    below: Option<HWND>,
+    /// Leave the order of the windows alone.
+    keep_order: bool,
     /// Milliseconds.
     timer: Option<u32>,
     /// The blur behind it. Not used when only the moving parts were drawn.
@@ -202,7 +218,7 @@ fn main() -> Result<()> {
         // Windows frees this when the program ends. A second copy sees it and stops.
         let _mutex = CreateMutexW(None, false, w!("TacetSingleInstance"))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            open_settings_of_first_copy();
+            show_first_copy();
             return Ok(());
         }
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
@@ -227,13 +243,17 @@ fn main() -> Result<()> {
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             settings,
             press: None,
+            menu_open: false,
             kind: Kind::Popup,
             shown: false,
             opacity: 0.0,
+            growth: None,
+            drawn: None,
             hide_at: None,
-            show_volume: false,
+            show_volume: None,
             song: Default::default(),
             phase: 0.0,
+            swell: 0.0,
             spin: 0.0,
             spot: Spot {
                 x: 0,
@@ -261,6 +281,9 @@ fn main() -> Result<()> {
             MessageBoxW(None, &HSTRING::from(text), w!("Tacet"), MB_ICONWARNING);
         }
 
+        with_app(App::greet);
+        update(window, true);
+
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
             DispatchMessageW(&message);
@@ -274,16 +297,12 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-unsafe fn open_settings_of_first_copy() {
+/// The user opened Tacet while it was already running.
+unsafe fn show_first_copy() {
     unsafe {
-        let Ok(window) = FindWindowW(CLASS, None) else {
-            return;
-        };
-        let mut process = 0;
-        GetWindowThreadProcessId(window, Some(&mut process));
-        // Only the program the user just started may bring a window to the front.
-        let _ = AllowSetForegroundWindow(process);
-        let _ = PostMessageW(Some(window), WM_OPEN_SETTINGS, WPARAM(0), LPARAM(0));
+        if let Ok(window) = FindWindowW(CLASS, None) {
+            let _ = PostMessageW(Some(window), WM_SHOW_OVERLAY, WPARAM(0), LPARAM(0));
+        }
     }
 }
 
@@ -409,26 +428,36 @@ impl App {
         self.hide_at = Some(Instant::now() + Duration::from_secs(seconds.into()));
     }
 
+    /// Shows that Tacet has started, also when nothing is playing or pop-ups are off.
+    fn greet(&mut self) {
+        let seconds = self.settings.popup_seconds.unwrap_or(4);
+        self.shown = true;
+        self.hide_at = Some(Instant::now() + Duration::from_secs(seconds.into()));
+    }
+
     fn open(&mut self, kind: Kind) {
+        if self.opacity > 0.0 && self.settings.animations {
+            self.growth = self.drawn.clone().map(|layout| (layout, 0.0));
+        }
         self.kind = kind;
         self.shown = true;
         self.hide_at = None;
-        self.show_volume = false;
+        self.show_volume = None;
         // Volume changes in the Windows mixer don't notify us, so read it again.
         self.player.send(Command::Refresh);
     }
 
-    fn toggle_controls(&mut self) {
+    fn toggle(&mut self) {
         if self.stays_open() {
             self.shown = false;
         } else {
-            self.open(Kind::Controls);
+            self.open(self.settings.opens);
         }
     }
 
     fn run(&mut self, action: Action) {
         let command = match action {
-            Action::ToggleOverlay => return self.toggle_controls(),
+            Action::ToggleOverlay => return self.toggle(),
             Action::PlayPause => Command::PlayPause,
             Action::Next => Command::Next,
             Action::Previous => Command::Previous,
@@ -441,7 +470,9 @@ impl App {
         };
         self.player.send(command);
         self.pop_up();
-        self.show_volume = matches!(action, Action::VolumeUp | Action::VolumeDown);
+        let seconds = self.settings.popup_seconds.unwrap_or(4);
+        self.show_volume = matches!(action, Action::VolumeUp | Action::VolumeDown)
+            .then(|| Instant::now() + Duration::from_secs(seconds.into()));
     }
 
     fn player_changed(&mut self) {
@@ -451,7 +482,7 @@ impl App {
             let named = !song.0.is_empty();
             self.song = song;
             if named {
-                self.show_volume = false;
+                self.show_volume = None;
                 self.pop_up();
             }
         }
@@ -462,13 +493,18 @@ impl App {
         let now = Instant::now();
         let elapsed = now - self.last_frame;
         self.last_frame = now;
-        if self.press.is_some() {
+        if self.press.is_some() || self.menu_open {
             self.stay_longer();
         }
         if self.hide_at.is_some_and(|time| now >= time) {
             self.shown = false;
             self.hide_at = None;
         }
+        let volume_over = self.show_volume.is_some_and(|time| now >= time);
+        if volume_over && self.stays_open() {
+            self.show_volume = None;
+        }
+        let changed = changed || volume_over;
 
         let animate = self.settings.animations;
         let target = if self.shown { 1.0 } else { 0.0 };
@@ -483,27 +519,50 @@ impl App {
             self.opacity = target;
         }
         if self.opacity == 0.0 && !self.shown {
-            self.show_volume = false;
+            self.growth = None;
+            self.show_volume = None;
             return Next {
                 visible: false,
                 raise: false,
+                below: None,
+                keep_order: false,
                 timer: None,
                 glass: None,
             };
         }
 
         let state = self.player.state();
-        let only_moving = !changed && !fading && now - self.last_full_frame < CLOCK_STEP;
+        let only_moving =
+            !changed && !fading && self.growth.is_none() && now - self.last_full_frame < CLOCK_STEP;
         if !only_moving {
             self.last_full_frame = now;
         }
-        if animate && state.playing {
+        let wanted = if state.playing { 1.0 } else { 0.0 };
+        if animate {
+            let elapsed = elapsed.min(Duration::from_millis(33)).as_secs_f32();
+            let time = if state.playing { RISE } else { CALM };
+            let step = elapsed / time.as_secs_f32();
+            self.swell += (wanted - self.swell).clamp(-step, step);
+        } else {
+            self.swell = wanted;
+        }
+        if animate && (state.playing || self.swell > 0.0) {
             let elapsed = elapsed.min(Duration::from_millis(100)).as_secs_f32();
             self.phase = (self.phase + elapsed * WAVE_SPEED) % TAU;
             self.spin = (self.spin + elapsed * DISC_SPEED) % TAU;
         }
 
-        let layout = self.layout(&state);
+        let mut layout = self.layout(&state);
+        if let Some((from, share)) = &mut self.growth {
+            let elapsed = elapsed.min(Duration::from_millis(33));
+            *share += elapsed.as_secs_f32() / GROW.as_secs_f32();
+            if *share < 1.0 {
+                // Fast at first, then slower.
+                layout = Layout::between(from, &layout, 1.0 - (1.0 - *share).powi(3));
+            } else {
+                self.growth = None;
+            }
+        }
         let scale = self.screen.scale;
         let size = real_size(&layout, scale);
         let (x, y) = self.settings.place.corner(&self.screen, size);
@@ -529,16 +588,18 @@ impl App {
                 Some(Press::Slider(control, value)) => Some((control, value)),
                 _ => None,
             },
-            show_volume: self.show_volume,
+            show_volume: self.show_volume.is_some(),
             phase: self.phase,
+            // Slow at both ends.
+            swell: self.swell * self.swell * (3.0 - 2.0 * self.swell),
             spin: self.spin,
             blurred: self.blurred,
             only_moving,
         };
-        let moves = animate && state.playing && frame.moves();
+        let moves = animate && (state.playing || self.swell > 0.0) && frame.moves();
         let _ = self.view.show(&frame, scale, self.spot);
 
-        let timer = if self.opacity != target || moves {
+        let timer = if self.opacity != target || moves || self.growth.is_some() {
             // Windows rounds this up to about 60 frames per second.
             Some(10)
         } else if state.playing {
@@ -546,24 +607,35 @@ impl App {
         } else {
             None
         };
-        // Wake up in time to hide the pop-up.
-        let hide_in = self.hide_at.map(|time| (time - now).as_millis() as u32 + 1);
+        // Wake up in time to hide the pop-up, or the volume in it.
+        let hide_in = self
+            .hide_at
+            .or(self.show_volume)
+            .map(|time| time.saturating_duration_since(now).as_millis() as u32 + 1);
         let glass = self.settings.style == Style::Glass && self.blurred;
+        let glass = glass.then(|| {
+            let radius = Style::Glass.look().panel_radius * layout.scale;
+            glass::Shape {
+                area: area_at((self.spot.x, self.spot.y), size),
+                radius: radius.min(layout.size.height / 2.0) * scale,
+                opacity: eased,
+            }
+        });
+        self.drawn = Some(layout);
         Next {
             visible: true,
             raise: !only_moving,
+            below: self
+                .panel
+                .as_ref()
+                .filter(|panel| panel.active)
+                .map(|panel| panel.window),
+            keep_order: self.menu_open,
             timer: match (timer, hide_in) {
                 (Some(timer), Some(hide_in)) => Some(timer.min(hide_in)),
                 (timer, hide_in) => timer.or(hide_in),
             },
-            glass: glass.then(|| {
-                let radius = Style::Glass.look().panel_radius * layout.scale;
-                glass::Shape {
-                    area: area_at((self.spot.x, self.spot.y), size),
-                    radius: radius.min(layout.size.height / 2.0) * scale,
-                    opacity: eased,
-                }
-            }),
+            glass,
         }
     }
 
@@ -587,7 +659,7 @@ impl App {
         let (x, y) = self.in_layout(mouse);
         let layout = self.layout(&self.player.state());
         let size = real_size(&layout, self.screen.scale);
-        if let Some(edges) = Edges::at(layout.size, layout.scale, x, y) {
+        if let Some(edges) = self.edges(&layout, x, y) {
             self.press = Some(Press::Resize {
                 edges,
                 from: mouse,
@@ -616,6 +688,13 @@ impl App {
         };
         self.player.send(command);
         false
+    }
+
+    fn edges(&self, layout: &Layout, x: f32, y: f32) -> Option<Edges> {
+        if self.settings.locked {
+            return None;
+        }
+        Edges::at(layout.size, layout.scale, x, y)
     }
 
     fn slide(&mut self, layout: &Layout, slider: Control, x: f32) {
@@ -655,7 +734,9 @@ impl App {
                     grab,
                     moved: true,
                 });
-                self.move_to(mouse, grab);
+                if !self.settings.locked {
+                    self.move_to(mouse, grab);
+                }
             }
             Some(Press::Resize { edges, from, area }) => {
                 self.resize(edges, (mouse.0 - from.0, mouse.1 - from.1), area);
@@ -715,8 +796,16 @@ impl App {
             Press::Slider(Control::Seek, value) => self.player.send(Command::SeekTo(value)),
             Press::Slider(..) => {}
             Press::Move { moved: true, .. } => self.save_place(),
-            Press::Move { .. } if self.kind == Kind::Popup => self.open(Kind::Controls),
-            Press::Move { .. } => {}
+            Press::Move { grab, .. } => {
+                let layout = self.layout(&self.player.state());
+                let (x, y) = (grab.0 * layout.size.width, grab.1 * layout.size.height);
+                if !layout.near_control(x, y) {
+                    self.open_and_remember(match self.kind {
+                        Kind::Popup => Kind::Controls,
+                        Kind::Controls => Kind::Popup,
+                    });
+                }
+            }
             Press::Resize { .. } => {
                 self.save_size(self.kind);
                 self.save_place();
@@ -731,7 +820,7 @@ impl App {
         let _ = unsafe { GetCursorPos(&mut mouse) };
         let (x, y) = self.in_layout((mouse.x, mouse.y));
         let layout = self.layout(&self.player.state());
-        Edges::at(layout.size, layout.scale, x, y).map_or(IDC_ARROW, Edges::cursor)
+        self.edges(&layout, x, y).map_or(IDC_ARROW, Edges::cursor)
     }
 
     fn with_panel<T>(
@@ -772,8 +861,8 @@ impl App {
             Change::Size(kind, shape) => {
                 self.set_size(kind, shape.size(self.settings.style));
                 self.save_size(kind);
-                // Show the one that changed.
-                self.open(kind);
+                // Show the one that changed, now and with the hotkey.
+                self.open_and_remember(kind);
             }
             Change::Bar(bar) => {
                 self.settings.bar = bar;
@@ -791,18 +880,17 @@ impl App {
             }
             Change::Animations => {
                 self.settings.animations ^= true;
-                let text = if self.settings.animations {
-                    "on"
-                } else {
-                    "off"
-                };
-                self.save(&[("animations", text.to_owned())]);
+                let text = settings::name_in(&SWITCH, self.settings.animations);
+                self.save(&[("animations", text)]);
             }
-            Change::ResetPlace => {
-                self.settings.place = Place::default();
-                self.settings.screen = None;
-                self.screen = Screen::main();
+            Change::Place(place) => {
+                self.settings.place = place;
                 self.save_place();
+            }
+            Change::Locked => {
+                self.settings.locked ^= true;
+                let text = settings::name_in(&SWITCH, self.settings.locked);
+                self.save(&[("locked", text)]);
             }
             Change::Hotkey(index, hotkey) => {
                 self.settings.hotkeys[index] = hotkey;
@@ -811,6 +899,12 @@ impl App {
                 self.stop_capture();
             }
         }
+    }
+
+    fn open_and_remember(&mut self, kind: Kind) {
+        self.settings.opens = kind;
+        self.save(&[("opens", settings::name_in(&KINDS, kind))]);
+        self.open(kind);
     }
 
     fn stop_capture(&mut self) {
@@ -840,8 +934,12 @@ fn update(window: HWND, changed: bool) {
     unsafe {
         if next.raise {
             // Also puts the overlay back on top, in case the game went over it.
-            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
-            let _ = SetWindowPos(window, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+            let mut flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+            if next.keep_order {
+                flags |= SWP_NOZORDER;
+            }
+            let above = next.below.unwrap_or(HWND_TOPMOST);
+            let _ = SetWindowPos(window, Some(above), 0, 0, 0, 0, flags);
         } else if !next.visible {
             let _ = ShowWindow(window, SW_HIDE);
         }
@@ -882,7 +980,7 @@ fn update_glass(window: HWND, shape: Option<glass::Shape>) {
 
 fn open_settings(window: HWND) {
     let Some((open, scale, icon, spot)) = with_app(|app| {
-        app.open(Kind::Controls);
+        app.open(app.settings.opens);
         let open = app.panel.as_ref().map(|panel| panel.window);
         (open, app.screen.scale, app.icon, app.spot)
     }) else {
@@ -907,7 +1005,18 @@ fn panel_closed() {
     let window = with_app(|app| {
         app.stop_capture();
         app.panel = None;
-        app.shown = false;
+        app.window
+    });
+    if let Some(window) = window {
+        update(window, true);
+    }
+}
+
+fn panel_activated(active: bool) {
+    let window = with_app(|app| {
+        if let Some(panel) = &mut app.panel {
+            panel.active = active;
+        }
         app.window
     });
     if let Some(window) = window {
@@ -916,6 +1025,15 @@ fn panel_closed() {
 }
 
 fn panel_pressed(press: PanelPress) {
+    if press == PanelPress::PickPlace {
+        let list = with_app(|app| app.with_panel(|panel, _, info| panel.place_list(info.settings)));
+        if let Some((window, scale, selected)) = list.flatten()
+            && let Some(place) = Panel::pick_place(window, scale, selected)
+        {
+            panel_pressed(PanelPress::Change(Change::Place(place)));
+        }
+        return;
+    }
     let Some(window) = with_app(|app| {
         match press {
             PanelPress::Change(change) => app.apply(change),
@@ -951,10 +1069,22 @@ fn panel_pressed(press: PanelPress) {
 }
 
 fn open_menu(window: HWND) {
-    match tray::menu(window) {
-        Some(Choice::Controls) => {
-            with_app(App::toggle_controls);
+    let Some((shown, locked)) = with_app(|app| {
+        app.menu_open = true;
+        (app.stays_open(), app.settings.locked)
+    }) else {
+        return;
+    };
+    let choice = tray::menu(window, shown, locked);
+    with_app(|app| app.menu_open = false);
+    match choice {
+        Some(Choice::Toggle) => {
+            with_app(App::toggle);
             update(window, true);
+        }
+        Some(Choice::Lock) => {
+            with_app(|app| app.apply(Change::Locked));
+            redraw_panel();
         }
         Some(Choice::Settings) => open_settings(window),
         Some(Choice::Quit) => {
@@ -1037,9 +1167,12 @@ unsafe extern "system" fn window_proc(
             }
             return LRESULT(0);
         }
-        WM_OPEN_SETTINGS => {
-            open_settings(window);
-            return LRESULT(0);
+        WM_SHOW_OVERLAY => {
+            with_app(|app| {
+                if !app.stays_open() {
+                    app.open(app.settings.opens);
+                }
+            });
         }
         WM_DISPLAYCHANGE => {
             with_app(|app| {

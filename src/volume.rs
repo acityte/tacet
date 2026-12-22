@@ -14,16 +14,38 @@ use windows::Win32::System::Threading::{
 use windows::core::{Interface, PWSTR, Result};
 
 /// `None` when Spotify has no audio session, for example before it first plays.
+/// Muted in the mixer counts as 0.
 pub fn get() -> Option<f32> {
-    let sessions = spotify_sessions().ok()?;
-    unsafe { sessions.first()?.GetMasterVolume().ok() }
+    let (level, muted) = read(spotify_sessions().ok()?.first()?).ok()?;
+    Some(if muted { 0.0 } else { level })
 }
 
+/// Also turns the sound on again if it was muted.
 pub fn set(level: f32) -> Result<()> {
     for session in spotify_sessions()? {
-        unsafe { session.SetMasterVolume(level.clamp(0.0, 1.0), ptr::null())? };
+        unsafe {
+            session.SetMasterVolume(level.clamp(0.0, 1.0), ptr::null())?;
+            session.SetMute(false, ptr::null())?;
+        }
     }
     Ok(())
+}
+
+pub fn change(by: f32) -> Result<()> {
+    let sessions = spotify_sessions()?;
+    let Some(session) = sessions.first() else {
+        return Ok(());
+    };
+    let (level, muted) = read(session)?;
+    if muted && by < 0.0 {
+        return Ok(());
+    }
+    set(level + by)
+}
+
+/// The level, and whether it is muted.
+fn read(session: &ISimpleAudioVolume) -> Result<(f32, bool)> {
+    unsafe { Ok((session.GetMasterVolume()?, session.GetMute()?.as_bool())) }
 }
 
 /// Spotify can play on any output device, so this checks all of them.

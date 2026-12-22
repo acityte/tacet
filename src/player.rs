@@ -185,9 +185,7 @@ impl Worker {
         // Volume works through the mixer, with or without a media session.
         match command {
             Command::SetVolume(level) => return volume::set(level),
-            Command::ChangeVolume(change) => {
-                return volume::get().map_or(Ok(()), |level| volume::set(level + change));
-            }
+            Command::ChangeVolume(change) => return volume::change(change),
             _ => {}
         }
         let Some(Subscription { session, .. }) = &self.session else {

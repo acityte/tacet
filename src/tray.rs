@@ -1,14 +1,17 @@
 //! The icon next to the clock, and the menu that it and the overlay share.
 
-use windows::Win32::Foundation::{HWND, POINT, SIZE};
+use windows::Win32::Foundation::{HWND, POINT, RECT, SIZE};
+use windows::Win32::Graphics::Gdi::PtInRect;
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIcon, CreatePopupMenu, DestroyMenu, GetCursorPos, HICON, MF_SEPARATOR,
-    MF_STRING, SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP,
+    AppendMenuW, CreateIcon, CreatePopupMenu, DestroyMenu, GetCursorPos, HICON, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PM_REMOVE, PeekMessageW, SetForegroundWindow,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_VERTICAL, TPMPARAMS, TrackPopupMenu, TrackPopupMenuEx,
+    WM_APP, WM_LBUTTONDOWN,
 };
-use windows::core::{Result, w};
+use windows::core::{HSTRING, Result, w};
 
 use crate::layout::rect;
 use crate::motion::{Piece, Wave, WaveLook};
@@ -20,7 +23,8 @@ pub const WM_TRAY: u32 = WM_APP + 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Choice {
-    Controls,
+    Toggle,
+    Lock,
     Settings,
     Quit,
 }
@@ -52,14 +56,25 @@ pub fn remove(window: HWND) {
 }
 
 /// Opens the menu at the mouse and waits for a choice.
-pub fn menu(window: HWND) -> Option<Choice> {
-    let choices = [Choice::Controls, Choice::Settings, Choice::Quit];
+pub fn menu(window: HWND, shown: bool, locked: bool) -> Option<Choice> {
+    let choices = [Choice::Toggle, Choice::Lock, Choice::Settings, Choice::Quit];
     unsafe {
         let menu = CreatePopupMenu().ok()?;
-        let _ = AppendMenuW(menu, MF_STRING, 1, w!("Show or hide controls"));
-        let _ = AppendMenuW(menu, MF_STRING, 2, w!("Settings"));
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            1,
+            if shown { w!("Hide") } else { w!("Show") },
+        );
+        let lock = if locked {
+            w!("Unlock position")
+        } else {
+            w!("Lock position")
+        };
+        let _ = AppendMenuW(menu, MF_STRING, 2, lock);
+        let _ = AppendMenuW(menu, MF_STRING, 3, w!("Settings"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        let _ = AppendMenuW(menu, MF_STRING, 3, w!("Quit Tacet"));
+        let _ = AppendMenuW(menu, MF_STRING, 4, w!("Quit Tacet"));
         let mut mouse = POINT::default();
         let _ = GetCursorPos(&mut mouse);
         // Without this, the menu stays open when the user clicks somewhere else.
@@ -78,6 +93,52 @@ pub fn menu(window: HWND) -> Option<Choice> {
     }
 }
 
+/// Opens a list below `field` and waits for a choice. Returns its index.
+pub fn list(window: HWND, names: &[&str], selected: Option<usize>, field: RECT) -> Option<usize> {
+    unsafe {
+        let menu = CreatePopupMenu().ok()?;
+        for (index, name) in names.iter().enumerate() {
+            let mark = if selected == Some(index) {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+            let _ = AppendMenuW(menu, MF_STRING | mark, index + 1, &HSTRING::from(*name));
+        }
+        // If there is no room below, it goes above the field.
+        let around = TPMPARAMS {
+            cbSize: size_of::<TPMPARAMS>() as u32,
+            rcExclude: field,
+        };
+        let picked = TrackPopupMenuEx(
+            menu,
+            (TPM_RETURNCMD | TPM_VERTICAL).0,
+            field.left,
+            field.bottom + 2,
+            window,
+            Some(&around),
+        );
+        let _ = DestroyMenu(menu);
+        let picked = (picked.0 as usize).checked_sub(1);
+        if picked.is_none() {
+            // A click on the field closes the list. Without this it would open again.
+            let mut mouse = POINT::default();
+            let _ = GetCursorPos(&mut mouse);
+            if PtInRect(&field, mouse).as_bool() {
+                let mut click = MSG::default();
+                let _ = PeekMessageW(
+                    &mut click,
+                    Some(window),
+                    WM_LBUTTONDOWN,
+                    WM_LBUTTONDOWN,
+                    PM_REMOVE,
+                );
+            }
+        }
+        picked
+    }
+}
+
 /// A white wave on a dark square.
 pub fn icon(painter: &Painter, side: i32) -> Result<HICON> {
     let scale = side as f32 / 32.0;
@@ -89,6 +150,7 @@ pub fn icon(painter: &Painter, side: i32) -> Result<HICON> {
     let wave = Wave {
         look: WaveLook::Line,
         phase: 0.0,
+        swell: 1.0,
         scale: scale * 1.6,
     };
     // Leave room at the sides.

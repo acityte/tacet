@@ -162,6 +162,7 @@ impl Size {
     }
 }
 
+#[derive(Clone)]
 pub struct Layout {
     pub style: Style,
     pub shape: Shape,
@@ -174,19 +175,64 @@ pub struct Layout {
     pub disc: Option<Rect>,
     /// The sunken display behind the text.
     pub display: Option<Rect>,
-    /// In a strip, the artist shares this line.
     pub title: Rect,
     pub artist: Rect,
     pub bar: Rect,
+    pub title_size: f32,
+    pub text_size: f32,
+    /// Whether the artist is beside the title instead of below it.
+    pub beside: bool,
+    /// Opacity of the title, the artist and the bar.
+    pub song_shown: f32,
     pub controls: Option<Controls>,
+    /// Opacity of the controls.
+    pub controls_shown: f32,
 }
 
+#[derive(Clone)]
 pub struct Controls {
     pub elapsed: Rect,
     pub length: Rect,
     pub buttons: [(Rect, Control); 5],
     pub speaker: Rect,
     pub volume: Rect,
+}
+
+impl Controls {
+    fn between(from: &Self, to: &Self, area: impl Fn(&Rect, &Rect) -> Rect) -> Self {
+        Self {
+            elapsed: area(&from.elapsed, &to.elapsed),
+            length: area(&from.length, &to.length),
+            buttons: std::array::from_fn(|index| {
+                let (place, control) = &to.buttons[index];
+                (area(&from.buttons[index].0, place), *control)
+            }),
+            speaker: area(&from.speaker, &to.speaker),
+            volume: area(&from.volume, &to.volume),
+        }
+    }
+
+    /// The controls of `layout`, where they go if its cover and size were these.
+    fn beside_cover(&self, layout: &Layout, cover: &Rect, size: Size) -> Self {
+        let stretch = |area: &Rect| layout.beside_cover(area, cover, size);
+        // Icons keep their shape.
+        let center = |area: &Rect| {
+            let moved = stretch(area);
+            let half = (area.right - area.left) / 2.0;
+            let middle = (moved.left + moved.right) / 2.0;
+            rect(middle - half, moved.top, middle + half, moved.bottom)
+        };
+        Self {
+            elapsed: stretch(&self.elapsed),
+            length: stretch(&self.length),
+            buttons: self
+                .buttons
+                .each_ref()
+                .map(|(area, control)| (center(area), *control)),
+            speaker: center(&self.speaker),
+            volume: stretch(&self.volume),
+        }
+    }
 }
 
 /// What a layout depends on besides its size.
@@ -226,8 +272,16 @@ impl Layout {
             title: empty,
             artist: empty,
             bar: empty,
+            title_size: 0.0,
+            text_size: 0.0,
+            beside: shape == Shape::Strip,
+            song_shown: 1.0,
             controls: None,
+            controls_shown: 1.0,
         };
+        let (look, step) = (style.look(), (shape as usize).min(2));
+        layout.title_size = look.titles[step] * layout.scale;
+        layout.text_size = look.texts[step] * layout.scale;
         let hidden = bar == Bar::Hidden;
         let time = if long { 50.0 } else { 34.0 } * layout.scale;
         if shape == Shape::Card {
@@ -238,6 +292,100 @@ impl Layout {
         layout.size = size;
         layout.move_by(frame);
         layout
+    }
+
+    /// On the way from one layout to another. `share` goes from 0 to 1.
+    pub fn between(from: &Self, to: &Self, share: f32) -> Self {
+        let mix = |from: f32, to: f32| from + (to - from) * share;
+        let area = |from: &Rect, to: &Rect| {
+            rect(
+                mix(from.left, to.left),
+                mix(from.top, to.top),
+                mix(from.right, to.right),
+                mix(from.bottom, to.bottom),
+            )
+        };
+        let either = |from: &Option<Rect>, to: &Option<Rect>| match (from, to) {
+            (Some(from), Some(to)) => Some(area(from, to)),
+            _ => *to,
+        };
+        // Where the text changes places, it would cross the cover. So it fades out, and in again
+        // at its new place.
+        let is_card = |layout: &Self| layout.shape == Shape::Card;
+        let moves = from.beside != to.beside || is_card(from) != is_card(to);
+        let leaving = moves && share < 0.3;
+        let song_shown = if !moves {
+            mix(from.song_shown, 1.0)
+        } else if leaving {
+            from.song_shown * (1.0 - share / 0.2).max(0.0)
+        } else {
+            ((share - 0.6) / 0.4).max(0.0)
+        };
+        let size = Size {
+            width: mix(from.size.width, to.size.width),
+            height: mix(from.size.height, to.size.height),
+        };
+        let cover = area(&from.cover, &to.cover);
+        let lines = if leaving { from } else { to };
+        let text = |pick: fn(&Self) -> &Rect| {
+            if moves {
+                lines.beside_cover(pick(lines), &cover, size)
+            } else {
+                area(pick(from), pick(to))
+            }
+        };
+        let before = from.controls_shown;
+        let (controls, controls_shown) = match (&from.controls, &to.controls) {
+            (Some(from), Some(to)) => (Some(Controls::between(from, to, area)), mix(before, 1.0)),
+            (None, None) => (None, 1.0),
+            // They only show up when there is room.
+            (Some(controls), None) => (
+                Some(controls.beside_cover(from, &cover, size)),
+                before * (1.0 - share * 1.8).max(0.0),
+            ),
+            (None, Some(controls)) => (
+                Some(controls.beside_cover(to, &cover, size)),
+                (share * 1.8 - 0.8).max(0.0),
+            ),
+        };
+        Self {
+            style: to.style,
+            shape: to.shape,
+            size,
+            scale: mix(from.scale, to.scale),
+            panel: area(&from.panel, &to.panel),
+            cover,
+            disc: either(&from.disc, &to.disc),
+            display: either(&from.display, &to.display),
+            title: text(|layout| &layout.title),
+            artist: text(|layout| &layout.artist),
+            bar: text(|layout| &layout.bar),
+            title_size: mix(from.title_size, to.title_size),
+            text_size: mix(from.text_size, to.text_size),
+            beside: lines.beside,
+            song_shown,
+            controls,
+            controls_shown,
+        }
+    }
+
+    /// Where a part of this layout goes if the cover and the size were these. It keeps its
+    /// distance to the cover, so it never goes over it.
+    fn beside_cover(&self, part: &Rect, cover: &Rect, size: Size) -> Rect {
+        let (old_start, start, down) = if self.shape == Shape::Card {
+            (0.0, 0.0, cover.bottom - self.cover.bottom)
+        } else {
+            let middles = cover.top + cover.bottom - self.cover.top - self.cover.bottom;
+            (self.cover.right, cover.right, middles / 2.0)
+        };
+        let stretch = (size.width - start) / (self.size.width - old_start);
+        let across = |x: f32| start + (x - old_start) * stretch;
+        rect(
+            across(part.left),
+            part.top + down,
+            across(part.right),
+            part.bottom + down,
+        )
     }
 
     /// The cover on the left, the rest to its right.
@@ -424,6 +572,18 @@ impl Layout {
         }
     }
 
+    /// Whether a click here was likely meant for a control.
+    pub fn near_control(&self, x: f32, y: f32) -> bool {
+        let Some(controls) = &self.controls else {
+            return false;
+        };
+        let near = |area: &Rect| contains(&grow(area, 8.0 * self.scale), x, y);
+        near(&self.bar)
+            || near(&controls.speaker)
+            || near(&controls.volume)
+            || controls.buttons.iter().any(|(area, _)| near(area))
+    }
+
     pub fn control_at(&self, x: f32, y: f32) -> Option<Control> {
         let controls = self.controls.as_ref()?;
         if contains(&self.bar, x, y) {
@@ -520,6 +680,65 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn grows_from_one_layout_to_another() {
+        let sizes = [(320.0, 38.0), (160.0, 28.0), (270.0, 66.0), (600.0, 90.0)];
+        let big_sizes = [
+            (236.0, 379.0),
+            (340.0, 116.0),
+            (900.0, 950.0),
+            (177.0, 284.0),
+        ];
+        let pairs = sizes
+            .into_iter()
+            .flat_map(|small| big_sizes.map(|big| (small, big)));
+        for ((_, style), (small, big)) in STYLES
+            .into_iter()
+            .flat_map(|style| pairs.clone().map(move |pair| (style, pair)))
+        {
+            let small = layout(Kind::Popup, style, small.0, small.1);
+            let big = layout(Kind::Controls, style, big.0, big.1);
+            for (from, to) in [(&small, &big), (&big, &small)] {
+                let start = Layout::between(from, to, 0.0);
+                assert!(start.cover == from.cover && start.title == from.title);
+                assert_eq!(start.title_size, from.title_size);
+                assert_eq!((start.song_shown, start.beside), (1.0, from.beside));
+                for step in 0..=50 {
+                    let way = Layout::between(from, to, step as f32 / 50.0);
+                    if way.song_shown > 0.0 {
+                        for text in [&way.title, &way.artist, &way.bar] {
+                            let apart = text.left >= way.cover.right - 0.1
+                                || text.top >= way.cover.bottom - 0.1;
+                            assert!(apart, "{style:?} {step}: {text:?} {:?}", way.cover);
+                            assert!(text.right > text.left, "{style:?} {step}: {text:?}");
+                        }
+                    }
+                }
+                let end = Layout::between(from, to, 1.0);
+                assert!((end.cover.right - to.cover.right).abs() < 0.01);
+                assert!((end.size.height - to.size.height).abs() < 0.01);
+                assert!((end.artist.bottom - to.artist.bottom).abs() < 0.01);
+                assert!((end.song_shown - 1.0).abs() < 0.01 && end.beside == to.beside);
+                let shown = |layout: &Layout| match layout.controls {
+                    Some(_) => layout.controls_shown,
+                    None => 0.0,
+                };
+                assert!((shown(&start) - shown(from)).abs() < 0.01);
+                assert!((shown(&end) - shown(to)).abs() < 0.01);
+            }
+        }
+    }
+
+    #[test]
+    fn clicks_beside_a_button_are_not_for_the_overlay() {
+        let standard = layout(Kind::Controls, Style::Tint, 340.0, 116.0);
+        assert!(standard.near_control(182.0, 74.0));
+        assert!(!standard.near_control(50.0, 50.0));
+        assert!(!standard.near_control(200.0, 22.0));
+        let strip = layout(Kind::Popup, Style::Tint, 320.0, 38.0);
+        assert!(!strip.near_control(300.0, 19.0));
     }
 
     fn check(layout: &Layout, name: &str) {

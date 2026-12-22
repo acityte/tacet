@@ -5,9 +5,9 @@ use std::sync::Arc;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BLENDFUNCTION, BeginPaint, BitBlt, EndPaint,
-    GetMonitorInfoW, HDC, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
-    PAINTSTRUCT, SRCCOPY,
+    AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BLENDFUNCTION, BeginPaint, BitBlt, ClientToScreen,
+    EndPaint, GetMonitorInfoW, HDC, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromPoint, PAINTSTRUCT, SRCCOPY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -21,26 +21,37 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW,
     LoadCursorW, RegisterClassW, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
-    SetForegroundWindow, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROY,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT,
-    WM_SETICON, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_CAPTION, WS_MINIMIZEBOX, WS_SYSMENU,
+    SetForegroundWindow, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE,
+    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
+    WM_MOUSEMOVE, WM_PAINT, WM_SETICON, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_CAPTION,
+    WS_MINIMIZEBOX, WS_SYSMENU,
 };
 use windows::core::{BOOL, Result, w};
 
 use crate::layout::{Control, Kind, Layout, Options, Rect, SHAPES, Shape, contains, grow, rect};
 use crate::paint::{Align, Canvas, Font, Painter};
+use crate::place::{PLACES, Place};
 use crate::player::State;
 use crate::settings::{ACTIONS, BARS, Bar, Hotkey, Settings};
 use crate::style::{STYLES, Style, hex, white};
+use crate::tray;
 use crate::view::{Frame, Picture};
 
 const WIDTH: f32 = 880.0;
-const HEIGHT: f32 = 672.0;
+const HEIGHT: f32 = 680.0;
 const EDGE: f32 = 28.0;
 /// Where the second column starts.
 const RIGHT: f32 = 484.0;
 const ROWS_TOP: f32 = 312.0;
+const PLACE_FIELD: Rect = rect(
+    156.0,
+    ROWS_TOP + 5.0 * 42.0,
+    316.0,
+    ROWS_TOP + 5.0 * 42.0 + 30.0,
+);
 const TILE: (f32, f32) = (197.0, 74.0);
+
+const ICON_DOWN: &str = "\u{E70D}";
 
 const STYLE_BITS: WINDOW_STYLE = WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
 
@@ -52,7 +63,8 @@ pub enum Change {
     /// Longer or shorter pop-ups.
     Seconds(i32),
     Animations,
-    ResetPlace,
+    Place(Place),
+    Locked,
     /// Index in `ACTIONS`.
     Hotkey(usize, Option<Hotkey>),
 }
@@ -63,6 +75,8 @@ pub enum Press {
     /// Wait for a new hotkey for this action.
     Capture(usize),
     StopCapture,
+    /// Open the list of positions.
+    PickPlace,
     WindowsColors,
     Close,
     Quit,
@@ -83,6 +97,7 @@ enum Look {
     Segment(&'static str, bool),
     Button(&'static str),
     Switch(bool),
+    Dropdown(&'static str),
     Key(String, bool),
 }
 
@@ -90,6 +105,13 @@ struct Item {
     area: Rect,
     press: Press,
     look: Look,
+}
+
+/// Index in `PLACES`, unless the user dragged it somewhere else.
+fn place_index(settings: &Settings) -> Option<usize> {
+    PLACES
+        .iter()
+        .position(|(_, place)| settings.place.is_at(*place))
 }
 
 fn items(info: &Info, capturing: Option<usize>) -> Vec<Item> {
@@ -152,14 +174,20 @@ fn items(info: &Info, capturing: Option<usize>) -> Vec<Item> {
         press: Press::Change(Change::Animations),
         look: Look::Switch(settings.animations),
     });
+    let place = place_index(settings).map_or("Your own spot", |index| PLACES[index].0);
     items.push(Item {
-        area: rect(156.0, row(5), 296.0, row(5) + 30.0),
-        press: Press::Change(Change::ResetPlace),
-        look: Look::Button("Move to top right"),
+        area: PLACE_FIELD,
+        press: Press::PickPlace,
+        look: Look::Dropdown(place),
+    });
+    items.push(Item {
+        area: rect(156.0, row(6) + 4.0, 196.0, row(6) + 26.0),
+        press: Press::Change(Change::Locked),
+        look: Look::Switch(settings.locked),
     });
     if settings.style == Style::Glass && !info.blurred {
         items.push(Item {
-            area: rect(EDGE, 624.0, EDGE + 176.0, 654.0),
+            area: rect(RIGHT, 636.0, RIGHT + 176.0, 664.0),
             press: Press::WindowsColors,
             look: Look::Button("Open Windows settings"),
         });
@@ -179,7 +207,7 @@ fn items(info: &Info, capturing: Option<usize>) -> Vec<Item> {
         });
     }
     items.push(Item {
-        area: rect(WIDTH - EDGE - 96.0, 630.0, WIDTH - EDGE, 658.0),
+        area: rect(WIDTH - EDGE - 96.0, 636.0, WIDTH - EDGE, 664.0),
         press: Press::Quit,
         look: Look::Button("Quit Tacet"),
     });
@@ -198,6 +226,8 @@ pub struct Panel {
     focused: Option<usize>,
     capturing: Option<usize>,
     note: Option<String>,
+    /// Whether the user is in this window. The overlay then stays below it.
+    pub active: bool,
 }
 
 impl Panel {
@@ -209,6 +239,32 @@ impl Panel {
     pub fn capture(&mut self, index: Option<usize>) {
         self.capturing = index;
         self.note = None;
+    }
+
+    /// Shows the list of positions below its field. Call it outside of `with_app`.
+    pub fn pick_place(window: HWND, scale: f32, settings_place: Option<usize>) -> Option<Place> {
+        let corner = |x: f32, y: f32| {
+            let mut point = POINT {
+                x: (x * scale).round() as i32,
+                y: (y * scale).round() as i32,
+            };
+            let _ = unsafe { ClientToScreen(window, &mut point) };
+            point
+        };
+        let field = RECT {
+            left: corner(PLACE_FIELD.left, 0.0).x,
+            top: corner(0.0, PLACE_FIELD.top).y,
+            right: corner(PLACE_FIELD.right, 0.0).x,
+            bottom: corner(0.0, PLACE_FIELD.bottom).y,
+        };
+        let names = PLACES.map(|(name, _)| name);
+        let picked = tray::list(window, &names, settings_place, field);
+        picked.map(|index| PLACES[index].1)
+    }
+
+    /// What `pick_place` needs.
+    pub fn place_list(&self, settings: &Settings) -> (HWND, f32, Option<usize>) {
+        (self.window, self.scale, place_index(settings))
     }
 
     fn position(&self, lparam: LPARAM) -> (f32, f32) {
@@ -356,12 +412,13 @@ impl Panel {
         );
 
         let rows = [
-            "Pop-up size",
-            "Controls size",
+            "Small size",
+            "Big size",
             "Song bar",
             "Pop-up time",
             "Animations",
             "Position",
+            "Lock position",
         ];
         for (index, name) in rows.into_iter().enumerate() {
             let top = ROWS_TOP + index as f32 * 42.0;
@@ -374,18 +431,23 @@ impl Panel {
         };
         text(&time, middle, rect(186.0, top, 246.0, top + 30.0), 0.94);
 
-        let hint = rect(EDGE, 564.0, RIGHT - 30.0, 584.0);
-        text(
-            "Drag the overlay to move it. Drag its edges to resize it.",
-            small,
-            hint,
-            0.6,
-        );
+        let hints = [
+            "New songs pop up small. Click the overlay to switch between small and big.",
+            if info.settings.locked {
+                "Unlock it to move or resize it with the mouse."
+            } else {
+                "Drag it to move it. Drag its edges to resize it."
+            },
+        ];
+        for (index, hint) in hints.into_iter().enumerate() {
+            let top = 608.0 + index as f32 * 18.0;
+            text(hint, small, rect(EDGE, top, RIGHT - 10.0, top + 18.0), 0.6);
+        }
         if info.settings.style == Style::Glass && !info.blurred {
             text(
                 "Glass can't blur the game: Windows transparency effects are off.",
                 small,
-                rect(EDGE, 594.0, RIGHT - 30.0, 614.0),
+                rect(EDGE, 648.0, RIGHT - 10.0, 668.0),
                 0.94,
             );
         }
@@ -454,6 +516,14 @@ impl Panel {
                     let color = if *on { hex(0x141518) } else { white(0.94) };
                     canvas.fill(&dot, radius - 3.0, &color);
                 }
+                Look::Dropdown(name) => {
+                    canvas.fill(area, 6.0, &white(if hovered { 0.16 } else { 0.1 }));
+                    let (left, right) = (area.left + 12.0, area.right - 12.0);
+                    let words = font(13.0, 500, Align::Left);
+                    text(name, words, rect(left, area.top, right, area.bottom), 0.94);
+                    let arrow = rect(right - 12.0, area.top, right, area.bottom);
+                    text(ICON_DOWN, Font::icon(10.0), arrow, 0.74);
+                }
                 Look::Key(name, waiting) => {
                     let shade = match (*waiting, hovered) {
                         (true, _) => 0.2,
@@ -510,6 +580,7 @@ impl Panel {
                     dragging: Some((Control::Seek, 0.4)),
                     show_volume: false,
                     phase: 0.0,
+                    swell: 1.0,
                     spin: 0.0,
                     blurred: false,
                     only_moving: false,
@@ -624,6 +695,7 @@ pub fn open(near: POINT, dpi_scale: f32, icon: HICON) -> Result<Panel> {
             focused: None,
             capturing: None,
             note: None,
+            active: false,
         })
     }
 }
@@ -716,6 +788,10 @@ unsafe extern "system" fn window_proc(
         // Letting go of Alt would open the window menu.
         WM_SYSKEYUP => return LRESULT(0),
         WM_KILLFOCUS => Some(Some(Some(Press::StopCapture))),
+        WM_ACTIVATE => {
+            crate::panel_activated(wparam.0 & 0xffff != 0);
+            return default();
+        }
         WM_DPICHANGED => {
             let area = unsafe { &*(lparam.0 as *const RECT) };
             let scale = (wparam.0 & 0xffff) as f32 / 96.0;

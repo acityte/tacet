@@ -14,15 +14,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::Result;
 
 use crate::cover::{Cover, Palette};
-use crate::layout::{Control, Controls, Layout, Rect, Shape, grow, rect};
+use crate::layout::{Control, Controls, Layout, Rect, grow, rect};
 use crate::motion::{Disc, Piece, Pixel, Wave, WaveLook, add_shadow, catch_clicks};
 use crate::paint::{Align, Canvas, Font, Gradient, Painter};
 use crate::player::{Repeat, SECOND, State};
 use crate::settings::Bar;
-use crate::style::{Colors, Look, Style, black, color, hex, white};
+use crate::style::{Colors, Look, Style, black, color, faded, hex, white};
 
 const ICON_NOTE: &str = "\u{E8D6}";
-const ICON_SPEAKER: &str = "\u{E767}";
 
 /// Everything one frame depends on.
 pub struct Frame<'a> {
@@ -35,6 +34,8 @@ pub struct Frame<'a> {
     pub show_volume: bool,
     /// Moves the wave, in radians.
     pub phase: f32,
+    /// Height of the wave, from 0 to 1.
+    pub swell: f32,
     /// Turns the vinyl, in radians.
     pub spin: f32,
     /// Whether Windows blurs the game behind a Glass overlay.
@@ -49,7 +50,7 @@ impl Frame<'_> {
     }
 
     fn shows_wave(&self) -> bool {
-        self.bar == Bar::Wave && self.shows_position()
+        self.bar == Bar::Wave && self.shows_position() && self.layout.song_shown > 0.0
     }
 
     /// Whether anything moves while the song plays.
@@ -191,7 +192,8 @@ impl Picture {
         if let Some(disc) = &layout.disc {
             let mut area = self.canvas.pixels(&grow(disc, 1.0));
             // The cover hides the rest.
-            area.left = (layout.cover.right * self.canvas.scale).round() as i32;
+            let edge = (layout.cover.right * self.canvas.scale).round() as i32;
+            area.left = edge.clamp(area.left, area.right - 1);
             areas.push(area);
         }
         let pixels = self.canvas.surface.pixels();
@@ -210,6 +212,7 @@ impl Picture {
     fn draw_moving(&mut self, frame: &Frame) {
         let layout = frame.layout;
         let colors = layout.style.colors(frame.palette());
+        let colors = colors.faded(layout.song_shown);
         let scale = layout.scale * self.canvas.scale;
         let screen_width = self.canvas.size.cx as usize;
         // Same order as in `draw_still`.
@@ -227,6 +230,7 @@ impl Picture {
                     _ => WaveLook::Line,
                 },
                 phase: frame.phase,
+                swell: frame.swell,
                 scale,
             };
             let mut piece = Piece {
@@ -326,7 +330,8 @@ impl Artist<'_> {
         if self.frame.shows_position() {
             self.bar(&layout.bar, self.frame.played());
         } else {
-            self.flat_bar(&layout.bar, self.frame.volume(), 5.0, &self.colors);
+            let colors = self.colors.faded(layout.song_shown);
+            self.flat_bar(&layout.bar, self.frame.volume(), 5.0, &colors);
         }
         if let Some(controls) = &layout.controls {
             self.controls(controls)?;
@@ -499,49 +504,53 @@ impl Artist<'_> {
     fn song(&self) {
         let (layout, state) = (self.frame.layout, self.frame.state);
         let title = match (state.connected, state.title.is_empty()) {
-            (false, _) => "Spotify isn't open",
-            (true, true) => "Nothing playing",
             (true, false) => &state.title,
+            _ => "Nothing is playing",
         };
         let subtitle = if self.frame.show_volume && layout.controls.is_none() {
             &format!("Volume {}%", (self.frame.volume() * 100.0).round())
         } else {
             &state.artist
         };
-        let step = match layout.shape {
-            Shape::Strip => 0,
-            Shape::Compact => 1,
-            _ => 2,
+        let font = |size, weight| Font {
+            size,
+            ..self.font(0.0, weight, Align::Left)
         };
-        let title_font = self.font(self.look.titles[step], self.look.bold, Align::Left);
-        let text_font = self.font(self.look.texts[step], 400, Align::Left);
+        let title_font = font(layout.title_size, self.look.bold);
+        let text_font = font(layout.text_size, 400);
         let (mut title_area, mut artist_area) = (layout.title, layout.artist);
-        if layout.shape == Shape::Strip {
+        if layout.beside {
             // The artist follows the title, and keeps some room if the title is long.
             let space = 8.0 * self.scale;
             let whole = title_area.right - title_area.left;
             let artist = self.painter.text_width(subtitle, text_font);
             let kept = artist.min(whole * 0.35) + space;
             let title = self.painter.text_width(title, title_font) + 1.0;
-            title_area.right = title_area.left + title.min(whole - kept);
+            let title = title.min(whole - kept);
+            title_area.right = title_area.left + title;
             artist_area.left = title_area.right + space;
-        } else if self.style() == Style::Terminal && layout.controls.is_some() {
-            let prompt = title_area;
-            title_area.left += 2.0 * MONO_WIDTH * title_font.size;
-            artist_area.left = title_area.left;
-            self.text("> ", title_font, &prompt, &self.colors.soft);
         }
-        self.text(title, title_font, &title_area, &self.colors.title);
-        self.text(subtitle, text_font, &artist_area, &self.colors.soft);
+        if self.style() == Style::Terminal && layout.controls.is_some() {
+            let prompt = title_area;
+            let indent = 2.0 * MONO_WIDTH * title_font.size * layout.controls_shown;
+            title_area.left += indent;
+            artist_area.left += indent;
+            let shown = layout.controls_shown * layout.song_shown;
+            let soft = faded(self.colors.soft, shown);
+            self.text("> ", title_font, &prompt, &soft);
+        }
+        let colors = self.colors.faded(layout.song_shown);
+        self.text(title, title_font, &title_area, &colors.title);
+        self.text(subtitle, text_font, &artist_area, &colors.soft);
     }
 
     /// The song position. A wave is drawn later, with the moving parts.
     fn bar(&self, area: &Rect, value: f32) {
         let canvas = self.canvas;
         let k = self.scale;
-        let colors = &self.colors;
+        let colors = &self.colors.faded(self.frame.layout.song_shown);
         if self.style() == Style::Terminal {
-            return self.text_bar(area, value);
+            return self.text_bar(area, value, colors);
         }
         match self.frame.bar {
             Bar::Wave | Bar::Hidden => {}
@@ -568,7 +577,7 @@ impl Artist<'_> {
     }
 
     /// The terminal style builds its bars from characters.
-    fn text_bar(&self, area: &Rect, value: f32) {
+    fn text_bar(&self, area: &Rect, value: f32, colors: &Colors) {
         let font = self.font(12.0, 400, Align::Left);
         let cell = MONO_WIDTH * font.size;
         let count = ((area.right - area.left) / cell).floor();
@@ -579,7 +588,7 @@ impl Artist<'_> {
             self.text(text, font, &area, color);
         };
         let repeat = |text: &str, times: f32| text.repeat(times.max(0.0) as usize);
-        let Colors { fill, track, .. } = &self.colors;
+        let Colors { fill, track, .. } = colors;
         match self.frame.bar {
             Bar::Wave | Bar::Hidden => {}
             Bar::Flat => {
@@ -648,10 +657,14 @@ impl Artist<'_> {
 
     fn controls(&self, controls: &Controls) -> Result<()> {
         let (frame, state, k) = (self.frame, self.frame.state, self.scale);
+        let shown = frame.layout.controls_shown;
+        if shown == 0.0 {
+            return Ok(());
+        }
         if frame.bar != Bar::Hidden {
             let elapsed = (state.duration as f64 * f64::from(frame.played())) as i64;
             let font = |align| self.font(self.look.time, self.look.time_weight, align);
-            let soft = &self.colors.soft;
+            let soft = &faded(self.colors.soft, shown);
             self.text(&clock(elapsed), font(Align::Left), &controls.elapsed, soft);
             let length = clock(state.duration);
             self.text(&length, font(Align::Right), &controls.length, soft);
@@ -662,7 +675,8 @@ impl Artist<'_> {
             Colors::keys()
         } else {
             self.colors
-        };
+        }
+        .faded(shown);
         for (area, control) in &controls.buttons {
             let (icon, active) = match control {
                 Control::Shuffle => (Icon::Shuffle, Some(state.shuffle)),
@@ -677,7 +691,7 @@ impl Artist<'_> {
             // In a card, the play button is larger.
             let size = (area.bottom - area.top) / 28.0;
             if receiver {
-                self.key_cap(&grow(area, -1.5 * k))?;
+                self.key_cap(&grow(area, -1.5 * k), shown)?;
             }
             let color = if active == Some(false) {
                 &colors.soft
@@ -695,25 +709,29 @@ impl Artist<'_> {
                 self.canvas.fill(&dot, radius, &colors.ink);
             }
         }
-        self.icon(Icon::Speaker, &controls.speaker, 14.0, &colors.soft);
+        // The same as "Volume 0%".
+        let silent = state.volume.is_some() && frame.volume() < 0.005;
+        let speaker = if silent { Icon::Muted } else { Icon::Speaker };
+        self.icon(speaker, &controls.speaker, 14.0, &colors.soft);
         self.flat_bar(&controls.volume, frame.volume(), 3.0, &colors);
         self.knob(&controls.volume, frame.volume(), &colors);
         Ok(())
     }
 
-    fn key_cap(&self, area: &Rect) -> Result<()> {
+    fn key_cap(&self, area: &Rect, shown: f32) -> Result<()> {
         let k = self.scale;
         let cap = rect(area.left, area.top + k, area.right, area.bottom - 1.5 * k);
         let edge = grow(&cap, k);
         let edge = rect(edge.left, edge.top, edge.right, edge.bottom + k);
-        self.canvas.fill(&edge, 3.0 * k, &hex(0x5d6269));
+        self.canvas
+            .fill(&edge, 3.0 * k, &faded(hex(0x5d6269), shown));
         let face = Gradient {
             from: (cap.left, cap.top),
             to: (cap.left, cap.bottom),
             stops: &[
-                (0.0, white(1.0)),
-                (0.08, hex(0xeceef0)),
-                (1.0, hex(0xb9bec4)),
+                (0.0, white(shown)),
+                (0.08, faded(hex(0xeceef0), shown)),
+                (1.0, faded(hex(0xb9bec4), shown)),
             ],
         };
         self.canvas.fill_gradient(&cap, 2.0 * k, &face)
@@ -751,6 +769,7 @@ enum Icon {
     Repeat,
     RepeatOne,
     Speaker,
+    Muted,
 }
 
 impl Icon {
@@ -763,7 +782,8 @@ impl Icon {
             Icon::Next => "\u{E893}",
             Icon::Repeat => "\u{E8EE}",
             Icon::RepeatOne => "\u{E8ED}",
-            Icon::Speaker => ICON_SPEAKER,
+            Icon::Speaker => "\u{E767}",
+            Icon::Muted => "\u{E74F}",
         }
     }
 
@@ -799,6 +819,10 @@ impl Icon {
             Icon::Speaker => [
                 0b00010001, 0b00110101, 0b11110011, 0b11110011,
                 0b11110011, 0b11110011, 0b00110101, 0b00010001,
+            ],
+            Icon::Muted => [
+                0b00010000, 0b00110000, 0b11110101, 0b11110010,
+                0b11110010, 0b11110101, 0b00110000, 0b00010000,
             ],
         }
     }
@@ -875,6 +899,57 @@ mod tests {
     use crate::layout::{Kind, Options, SHAPES, Size};
     use crate::style::STYLES;
 
+    /// Growing passes through sizes that no layout is made for.
+    #[test]
+    fn draws_every_step_of_growing() {
+        let painter = Painter::new().unwrap();
+        let mut state = State::default();
+        state.connected = true;
+        state.title = "Last Night Bus Out of Harbour Street".to_owned();
+        state.artist = "The Long Weekend".to_owned();
+        state.duration = 214 * SECOND;
+        state.cover = Some(Arc::new(Cover::example()));
+        let layout = |kind, style, (width, height)| {
+            let options = Options {
+                kind,
+                style,
+                bar: Bar::Wave,
+                long: false,
+            };
+            Layout::new(options, Size { width, height }.clamped(kind, style))
+        };
+        for (_, style) in STYLES {
+            for small in [(160.0, 28.0), (270.0, 66.0)] {
+                for big in [(177.0, 284.0), (340.0, 116.0)] {
+                    let small = layout(Kind::Popup, style, small);
+                    let big = layout(Kind::Controls, style, big);
+                    for step in 0..=6 {
+                        let share = step as f32 / 6.0;
+                        let there = Layout::between(&small, &big, share);
+                        // Clicked again halfway.
+                        let back = Layout::between(&there, &small, share);
+                        for layout in [&there, &back, &Layout::between(&big, &small, share)] {
+                            let frame = Frame {
+                                layout,
+                                state: &state,
+                                bar: Bar::Wave,
+                                dragging: None,
+                                show_volume: false,
+                                phase: 1.0,
+                                swell: 1.0,
+                                spin: 1.0,
+                                blurred: false,
+                                only_moving: false,
+                            };
+                            let mut picture = Picture::new(&painter, layout, 1.0).unwrap();
+                            picture.draw(&painter, &frame).unwrap();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Draws every style in every shape, to look at them all at once:
     /// `TACET_SHEET=sheet.bmp cargo test -- --ignored`
     /// `TACET_BAR` and `TACET_SIZE` (like 500x200) change what is drawn.
@@ -943,6 +1018,7 @@ mod tests {
                     dragging: Some((Control::Seek, 0.4)),
                     show_volume: false,
                     phase: 0.0,
+                    swell: 1.0,
                     spin: 0.5,
                     blurred: false,
                     only_moving: false,

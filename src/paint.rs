@@ -390,13 +390,15 @@ impl Canvas {
         self.fill_with(area, radius, picture);
     }
 
-    /// The real pixels that `area` touches.
+    /// The real pixels that `area` touches. At least one, even if it is outside.
     pub fn pixels(&self, area: &Rect) -> RECT {
+        let left = ((area.left * self.scale).floor() as i32).clamp(0, self.size.cx - 1);
+        let top = ((area.top * self.scale).floor() as i32).clamp(0, self.size.cy - 1);
         RECT {
-            left: ((area.left * self.scale).floor() as i32).max(0),
-            top: ((area.top * self.scale).floor() as i32).max(0),
-            right: ((area.right * self.scale).ceil() as i32).min(self.size.cx),
-            bottom: ((area.bottom * self.scale).ceil() as i32).min(self.size.cy),
+            left,
+            top,
+            right: ((area.right * self.scale).ceil() as i32).clamp(left + 1, self.size.cx),
+            bottom: ((area.bottom * self.scale).ceil() as i32).clamp(top + 1, self.size.cy),
         }
     }
 

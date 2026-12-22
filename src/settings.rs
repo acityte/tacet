@@ -8,7 +8,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_SHIFT,
 };
 
-use crate::layout::{Shape, Size};
+use crate::layout::{Kind, Shape, Size};
 use crate::place::Place;
 use crate::style::{STYLES, Style};
 
@@ -59,6 +59,8 @@ pub const BARS: [(&str, Bar); 5] = [
     ("Hidden", Bar::Hidden),
 ];
 
+pub const KINDS: [(&str, Kind); 2] = [("Pop-up", Kind::Popup), ("Controls", Kind::Controls)];
+
 const DEFAULTS: &str = "\
 # Tacet settings. Restart Tacet after you change this file.
 #
@@ -80,7 +82,7 @@ repeat = none
 ";
 
 /// Each one is added to files from before it existed.
-const LOOK_DEFAULTS: [(&str, &str); 8] = [
+const LOOK_DEFAULTS: [(&str, &str); 10] = [
     (
         "style",
         "
@@ -104,6 +106,14 @@ popup_size = 270x66
     ),
     ("controls_size", "controls_size = 340x116\n"),
     (
+        "opens",
+        "
+# The size that toggle_overlay shows: pop-up (small) or controls (big).
+# Tacet remembers the last one here.
+opens = controls
+",
+    ),
+    (
         "position",
         "
 # Across and down the screen, from 0 to 1. Easier to change by dragging the overlay.
@@ -111,6 +121,13 @@ position = 1, 0
 ",
     ),
     ("screen", "screen = main\n"),
+    (
+        "locked",
+        "
+# Whether dragging is turned off: on or off
+locked = off
+",
+    ),
     (
         "popup_seconds",
         "
@@ -189,6 +206,10 @@ pub struct Settings {
     pub bar: Bar,
     pub popup_size: Size,
     pub controls_size: Size,
+    /// What the hotkey shows: the one that was open last.
+    pub opens: Kind,
+    /// Dragging doesn't move or resize the overlay.
+    pub locked: bool,
     pub place: Place,
     /// `None` is the main screen.
     pub screen: Option<String>,
@@ -207,6 +228,8 @@ impl Default for Settings {
             bar: Bar::default(),
             popup_size: Shape::Compact.size(Style::default()),
             controls_size: Shape::Standard.size(Style::default()),
+            opens: Kind::Controls,
+            locked: false,
             place: Place::default(),
             screen: None,
             popup_seconds: Some(4),
@@ -332,10 +355,11 @@ impl Settings {
                     .filter(|seconds| (1..=60).contains(seconds));
                 self.popup_seconds = Some(seconds.ok_or(unknown("from 1 to 60"))?);
             }
+            "opens" => self.opens = named(&KINDS, value).ok_or(unknown("pop-up or controls"))?,
             "animations" => {
-                let switch = [("on", true), ("off", false)];
-                self.animations = named(&switch, value).ok_or(unknown("on or off"))?;
+                self.animations = named(&SWITCH, value).ok_or(unknown("on or off"))?;
             }
+            "locked" => self.locked = named(&SWITCH, value).ok_or(unknown("on or off"))?,
             _ => {
                 let index = ACTIONS
                     .iter()
@@ -352,13 +376,15 @@ impl Settings {
     }
 }
 
+pub const SWITCH: [(&str, bool); 2] = [("on", true), ("off", false)];
+
 fn named<T: Copy>(list: &[(&str, T)], wanted: &str) -> Option<T> {
     list.iter()
         .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
         .map(|(_, value)| *value)
 }
 
-/// The name of a style or bar, as it goes in the file.
+/// The name of a choice, as it goes in the file.
 pub fn name_in<T: PartialEq>(list: &[(&str, T)], wanted: T) -> String {
     list.iter()
         .find(|(_, value)| *value == wanted)
@@ -462,10 +488,12 @@ mod tests {
         assert_eq!(settings.screen, defaults.screen);
         assert_eq!(settings.popup_seconds, defaults.popup_seconds);
         assert_eq!(settings.animations, defaults.animations);
+        assert_eq!(settings.opens, defaults.opens);
+        assert_eq!(settings.locked, defaults.locked);
 
         let settings = parse(
             "style = Pixel\nbar = Blocks\npopup_size = 300 x 80\nposition = 0.5, 0.25\n\
-             screen = \\\\.\\DISPLAY2\npopup_seconds = none\nanimations = Off",
+             screen = \\\\.\\DISPLAY2\npopup_seconds = none\nanimations = Off\nopens = pop-up\nlocked = on",
         );
         assert!(settings.problems.is_empty(), "{:?}", settings.problems);
         assert_eq!(settings.style, Style::Pixel);
@@ -474,10 +502,11 @@ mod tests {
         assert_eq!(settings.place, Place { x: 0.5, y: 0.25 });
         assert_eq!(settings.screen.as_deref(), Some("\\\\.\\DISPLAY2"));
         assert_eq!(settings.popup_seconds, None);
-        assert!(!settings.animations);
+        assert!(!settings.animations && settings.locked);
+        assert_eq!(settings.opens, Kind::Popup);
 
-        let bad = "style = x\nbar = x\npopup_size = 0x9\nposition = NaN, 0\npopup_seconds = 0\nanimations = x";
-        assert_eq!(parse(bad).problems.len(), 6);
+        let bad = "style = x\nbar = x\npopup_size = 0x9\nposition = NaN, 0\npopup_seconds = 0\nanimations = x\nopens = x\nlocked = x";
+        assert_eq!(parse(bad).problems.len(), 8);
     }
 
     #[test]

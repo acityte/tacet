@@ -76,6 +76,18 @@ pub struct Place {
     pub y: f32,
 }
 
+pub const PLACES: [(&str, Place); 9] = [
+    ("Top left", Place { x: 0.0, y: 0.0 }),
+    ("Top center", Place { x: 0.5, y: 0.0 }),
+    ("Top right", Place { x: 1.0, y: 0.0 }),
+    ("Middle left", Place { x: 0.0, y: 0.5 }),
+    ("Center", Place { x: 0.5, y: 0.5 }),
+    ("Middle right", Place { x: 1.0, y: 0.5 }),
+    ("Bottom left", Place { x: 0.0, y: 1.0 }),
+    ("Bottom center", Place { x: 0.5, y: 1.0 }),
+    ("Bottom right", Place { x: 1.0, y: 1.0 }),
+];
+
 impl Default for Place {
     fn default() -> Self {
         Self { x: 1.0, y: 0.0 }
@@ -83,6 +95,11 @@ impl Default for Place {
 }
 
 impl Place {
+    /// Whether both look the same. Rounding to whole pixels moves a place a little.
+    pub fn is_at(self, other: Self) -> bool {
+        (self.x - other.x).abs() < 0.002 && (self.y - other.y).abs() < 0.002
+    }
+
     /// The top left corner of a window of this size, in real pixels.
     pub fn corner(self, screen: &Screen, size: SIZE) -> (i32, i32) {
         let area = &screen.area;
