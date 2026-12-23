@@ -82,7 +82,7 @@ repeat = none
 ";
 
 /// Each one is added to files from before it existed.
-const LOOK_DEFAULTS: [(&str, &str); 11] = [
+const LOOK_DEFAULTS: [(&str, &str); 13] = [
     (
         "style",
         "
@@ -126,6 +126,20 @@ position = 1, 0
         "
 # Whether dragging is turned off: on or off
 locked = off
+",
+    ),
+    (
+        "grow_on_hover",
+        "
+# Whether the small size grows when the mouse is on it: on or off
+grow_on_hover = off
+",
+    ),
+    (
+        "shrink_on_leave",
+        "
+# Whether the big size shrinks when the mouse leaves it: on or off
+shrink_on_leave = off
 ",
     ),
     (
@@ -217,6 +231,9 @@ pub struct Settings {
     pub opens: Kind,
     /// Dragging doesn't move or resize the overlay.
     pub locked: bool,
+    pub grow_on_hover: bool,
+    /// `None` keeps the big size until the user changes it.
+    pub shrink_on_leave: bool,
     /// No motion and no live blur while a game is in front.
     pub competitive: bool,
     pub place: Place,
@@ -239,6 +256,8 @@ impl Default for Settings {
             controls_size: Shape::Standard.size(Style::default()),
             opens: Kind::Controls,
             locked: false,
+            grow_on_hover: false,
+            shrink_on_leave: false,
             competitive: false,
             place: Place::default(),
             screen: None,
@@ -365,6 +384,12 @@ impl Settings {
                     .ok()
                     .filter(|seconds| (1..=60).contains(seconds));
                 self.popup_seconds = Some(seconds.ok_or(unknown("from 1 to 60"))?);
+            }
+            "shrink_on_leave" => {
+                self.shrink_on_leave = named(&SWITCH, value).ok_or(unknown("on or off"))?;
+            }
+            "grow_on_hover" => {
+                self.grow_on_hover = named(&SWITCH, value).ok_or(unknown("on or off"))?;
             }
             "opens" => self.opens = named(&KINDS, value).ok_or(unknown("pop-up or controls"))?,
             "animations" => {
@@ -504,11 +529,13 @@ mod tests {
         assert_eq!(settings.animations, defaults.animations);
         assert_eq!(settings.opens, defaults.opens);
         assert_eq!(settings.locked, defaults.locked);
+        assert_eq!(settings.grow_on_hover, defaults.grow_on_hover);
+        assert_eq!(settings.shrink_on_leave, defaults.shrink_on_leave);
         assert_eq!(settings.competitive, defaults.competitive);
 
         let settings = parse(
             "style = Pixel\nbar = Blocks\npopup_size = 300 x 80\nposition = 0.5, 0.25\n\
-             screen = \\\\.\\DISPLAY2\npopup_seconds = none\nanimations = Off\nopens = pop-up\nlocked = on\ncompetitive = on",
+             screen = \\\\.\\DISPLAY2\npopup_seconds = none\nanimations = Off\nopens = pop-up\nlocked = on\ncompetitive = on\ngrow_on_hover = on\nshrink_on_leave = on",
         );
         assert!(settings.problems.is_empty(), "{:?}", settings.problems);
         assert_eq!(settings.style, Style::Pixel);
@@ -519,9 +546,10 @@ mod tests {
         assert_eq!(settings.popup_seconds, None);
         assert!(!settings.animations && settings.locked && settings.competitive);
         assert_eq!(settings.opens, Kind::Popup);
+        assert!(settings.grow_on_hover && settings.shrink_on_leave);
 
-        let bad = "style = x\nbar = x\npopup_size = 0x9\nposition = NaN, 0\npopup_seconds = 0\nanimations = x\nopens = x\nlocked = x\ncompetitive = x";
-        assert_eq!(parse(bad).problems.len(), 9);
+        let bad = "style = x\nbar = x\npopup_size = 0x9\nposition = NaN, 0\npopup_seconds = 0\nanimations = x\nopens = x\nlocked = x\ncompetitive = x\ngrow_on_hover = x\nshrink_on_leave = x";
+        assert_eq!(parse(bad).problems.len(), 11);
     }
 
     #[test]

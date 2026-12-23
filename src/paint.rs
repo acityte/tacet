@@ -1,6 +1,6 @@
 //! Basic drawing: shapes, text and bitmaps in memory.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use windows::Win32::Foundation::{RECT, SIZE};
@@ -9,11 +9,12 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_BRUSH_PROPERTIES,
-    D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Brush, ID2D1DCRenderTarget,
-    ID2D1Factory, ID2D1LinearGradientBrush, ID2D1SolidColorBrush,
+    D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_NO_SNAP, D2D1_DRAW_TEXT_OPTIONS_NONE,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1CreateFactory, ID2D1Brush, ID2D1DCRenderTarget, ID2D1Factory, ID2D1LinearGradientBrush,
+    ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -194,6 +195,8 @@ pub struct Canvas {
     pub size: SIZE,
     pub scale: f32,
     pub surface: Surface,
+    /// Text is sharper on whole pixels, but shakes when it moves slowly.
+    pub text_snaps: Cell<bool>,
     target: ID2D1DCRenderTarget,
     brush: ID2D1SolidColorBrush,
 }
@@ -219,6 +222,7 @@ impl Canvas {
                 size,
                 scale,
                 surface,
+                text_snaps: Cell::new(true),
                 target,
                 brush,
             })
@@ -348,7 +352,11 @@ impl Canvas {
                 &format,
                 area,
                 &self.brush,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                if self.text_snaps.get() {
+                    D2D1_DRAW_TEXT_OPTIONS_NONE
+                } else {
+                    D2D1_DRAW_TEXT_OPTIONS_NO_SNAP
+                },
                 DWRITE_MEASURING_MODE_NATURAL,
             );
         }

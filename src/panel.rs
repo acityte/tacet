@@ -38,16 +38,18 @@ use crate::tray;
 use crate::view::{Frame, Picture};
 
 const WIDTH: f32 = 880.0;
-const HEIGHT: f32 = 722.0;
+const HEIGHT: f32 = 772.0;
 const EDGE: f32 = 28.0;
 /// Where the second column starts.
 const RIGHT: f32 = 484.0;
 const ROWS_TOP: f32 = 312.0;
+/// From one row to the next.
+const ROW: f32 = 38.0;
 const PLACE_FIELD: Rect = rect(
     156.0,
-    ROWS_TOP + 6.0 * 42.0,
+    ROWS_TOP + 8.0 * ROW,
     316.0,
-    ROWS_TOP + 6.0 * 42.0 + 30.0,
+    ROWS_TOP + 8.0 * ROW + 30.0,
 );
 const TILE: (f32, f32) = (197.0, 74.0);
 
@@ -62,6 +64,8 @@ pub enum Change {
     Bar(Bar),
     /// Longer or shorter pop-ups.
     Seconds(i32),
+    GrowOnHover,
+    ShrinkOnLeave,
     Animations,
     Place(Place),
     Locked,
@@ -128,7 +132,7 @@ fn items(info: &Info, capturing: Option<usize>) -> Vec<Item> {
         });
     }
 
-    let row = |index: usize| ROWS_TOP + index as f32 * 42.0;
+    let row = |index: usize| ROWS_TOP + index as f32 * ROW;
     let mut segments = |index: usize, choices: Vec<(&'static str, bool, Change)>| {
         let width = (RIGHT - 40.0 - 156.0) / choices.len().max(4) as f32;
         for (place, (name, selected, change)) in choices.into_iter().enumerate() {
@@ -156,27 +160,36 @@ fn items(info: &Info, capturing: Option<usize>) -> Vec<Item> {
     segments(0, sizes(Kind::Popup, &SHAPES));
     segments(1, sizes(Kind::Controls, &SHAPES[2..]));
     segments(
-        2,
+        4,
         BARS.into_iter()
             .map(|(name, bar)| (name, settings.bar == bar, Change::Bar(bar)))
             .collect(),
     );
 
-    let top = row(3);
-    for (left, name, change) in [(156.0, "−", -1), (246.0, "+", 1)] {
+    items.push(Item {
+        area: rect(156.0, row(2) + 4.0, 196.0, row(2) + 26.0),
+        press: Press::Change(Change::GrowOnHover),
+        look: Look::Switch(settings.grow_on_hover),
+    });
+    items.push(Item {
+        area: rect(156.0, row(3) + 4.0, 196.0, row(3) + 26.0),
+        press: Press::Change(Change::ShrinkOnLeave),
+        look: Look::Switch(settings.shrink_on_leave),
+    });
+    for (left, name, step) in [(156.0, "−", -1), (246.0, "+", 1)] {
         items.push(Item {
-            area: rect(left, top, left + 30.0, top + 30.0),
-            press: Press::Change(Change::Seconds(change)),
+            area: rect(left, row(5), left + 30.0, row(5) + 30.0),
+            press: Press::Change(Change::Seconds(step)),
             look: Look::Button(name),
         });
     }
     items.push(Item {
-        area: rect(156.0, row(4) + 4.0, 196.0, row(4) + 26.0),
+        area: rect(156.0, row(6) + 4.0, 196.0, row(6) + 26.0),
         press: Press::Change(Change::Animations),
         look: Look::Switch(settings.animations),
     });
     items.push(Item {
-        area: rect(156.0, row(5) + 4.0, 196.0, row(5) + 26.0),
+        area: rect(156.0, row(7) + 4.0, 196.0, row(7) + 26.0),
         press: Press::Change(Change::Competitive),
         look: Look::Switch(settings.competitive),
     });
@@ -187,7 +200,7 @@ fn items(info: &Info, capturing: Option<usize>) -> Vec<Item> {
         look: Look::Dropdown(place),
     });
     items.push(Item {
-        area: rect(156.0, row(7) + 4.0, 196.0, row(7) + 26.0),
+        area: rect(156.0, row(9) + 4.0, 196.0, row(9) + 26.0),
         press: Press::Change(Change::Locked),
         look: Look::Switch(settings.locked),
     });
@@ -425,6 +438,8 @@ impl Panel {
         let rows = [
             "Small size",
             "Big size",
+            "Grow on hover",
+            "Shrink on leave",
             "Song bar",
             "Pop-up time",
             "Animations",
@@ -433,17 +448,17 @@ impl Panel {
             "Lock position",
         ];
         for (index, name) in rows.into_iter().enumerate() {
-            let top = ROWS_TOP + index as f32 * 42.0;
+            let top = ROWS_TOP + index as f32 * ROW;
             text(name, label, rect(EDGE, top, 150.0, top + 30.0), 0.74);
         }
-        let top = ROWS_TOP + 3.0 * 42.0;
+        let top = ROWS_TOP + 5.0 * ROW;
         let time = match info.settings.popup_seconds {
             Some(seconds) => format!("{seconds} s"),
             None => "Off".to_owned(),
         };
         text(&time, middle, rect(186.0, top, 246.0, top + 30.0), 0.94);
 
-        let top = ROWS_TOP + 5.0 * 42.0;
+        let top = ROWS_TOP + 7.0 * ROW;
         let area = rect(210.0, top, RIGHT - 10.0, top + 30.0);
         text("No motion or live blur in games", small, area, 0.6);
 
@@ -488,8 +503,8 @@ impl Panel {
         text(note, right, area, 0.6);
 
         // One box behind each group of segments.
-        for (index, count) in [(0.0, 4.0), (1.0, 2.0), (2.0, 5.0)] {
-            let top = ROWS_TOP + index * 42.0;
+        for (index, count) in [(0.0, 4.0), (1.0, 2.0), (4.0, 5.0)] {
+            let top = ROWS_TOP + index * ROW;
             let width = (RIGHT - 40.0 - 156.0) / f32::max(count, 4.0);
             let area = rect(156.0, top, 156.0 + count * width, top + 30.0);
             canvas.fill(&area, 7.0, &white(0.06));
@@ -600,6 +615,7 @@ impl Panel {
                     spin: 0.0,
                     blurred: false,
                     only_moving: false,
+                    growing: false,
                 };
                 picture.draw(painter, &frame)?;
                 self.previews.push(picture);

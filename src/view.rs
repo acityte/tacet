@@ -42,6 +42,8 @@ pub struct Frame<'a> {
     pub blurred: bool,
     /// Redraws only the moving parts. Everything else must be unchanged.
     pub only_moving: bool,
+    /// It is changing size.
+    pub growing: bool,
 }
 
 impl Frame<'_> {
@@ -169,6 +171,7 @@ impl Picture {
             colors: layout.style.colors(frame.palette()),
             scale: layout.scale,
         };
+        self.canvas.text_snaps.set(!frame.growing);
         self.canvas
             .draw(&D2D1_COLOR_F::default(), || artist.draw(&self.cover))?;
 
@@ -940,6 +943,7 @@ mod tests {
                                 spin: 1.0,
                                 blurred: false,
                                 only_moving: false,
+                                growing: true,
                             };
                             let mut picture = Picture::new(&painter, layout, 1.0).unwrap();
                             picture.draw(&painter, &frame).unwrap();
@@ -1022,6 +1026,7 @@ mod tests {
                     spin: 0.5,
                     blurred: false,
                     only_moving: false,
+                    growing: false,
                 };
                 picture.draw(&painter, &frame).unwrap();
                 let width = picture.canvas.size.cx as usize;

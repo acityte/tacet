@@ -10,12 +10,17 @@ When a new song starts, Tacet pops up for a few seconds and fades away. Press `A
 - **Hotkeys and buttons.** Play, skip, seek, shuffle, repeat and volume, without leaving the game.
 - **Its own volume.** Turns Spotify up or down and leaves the game alone.
 - **Any size, any spot.** Drag it to move it, drag its edges to resize it, then lock it in place.
-- **Light.** About 10 to 13 MB of memory. Close to no CPU while hidden, and 2 to 5% of one core while the wave moves at normal sizes.
+- **Light.** Usually 15 to 25 MB of memory. Close to no CPU while hidden, and 2 to 5% of one core while the wave moves at normal sizes.
 - **No login.** It talks to the Spotify desktop app through Windows, so it needs no account access.
 
 ## Sizes
 
 New songs pop up small. Click the overlay to switch between small and big.
+
+Don't want to click? Turn these on in the settings:
+
+- **Grow on hover:** it grows when you point at it.
+- **Shrink on leave:** it shrinks again half a second after the mouse leaves.
 
 ![Tacet as a strip, compact, standard and as a card](docs/sizes.png)
 

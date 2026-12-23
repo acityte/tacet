@@ -23,26 +23,30 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MOD_NOREPEAT, RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey,
+    MOD_NOREPEAT, RegisterHotKey, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent, UnregisterHotKey,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, FindWindowW,
-    GetCursorPos, GetMessageW, HICON, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_SIZENESW, IDC_SIZENS,
-    IDC_SIZENWSE, IDC_SIZEWE, KillTimer, LoadCursorW, MA_NOACTIVATE, MB_ICONWARNING, MSG,
-    MessageBoxW, PBT_APMRESUMEAUTOMATIC, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SW_HIDE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetTimer, SetWindowPos, ShowWindow, WM_APP,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
-    WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_POWERBROADCAST,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CURSOR_SHOWING, CURSORINFO, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
+    DispatchMessageW, FindWindowW, GetCursorInfo, GetCursorPos, HICON, HTCLIENT, HWND_TOPMOST,
+    IDC_ARROW, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, KillTimer, LoadCursorW,
+    MA_NOACTIVATE, MB_ICONWARNING, MSG, MessageBoxW, PBT_APMRESUMEAUTOMATIC, PM_REMOVE,
+    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_HIDE,
+    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor,
+    SetTimer, SetWindowPos, ShowWindow, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WaitMessage,
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
@@ -71,7 +75,11 @@ const CLOCK_STEP: Duration = Duration::from_millis(500);
 const FADE_IN: Duration = Duration::from_millis(200);
 const FADE_OUT: Duration = Duration::from_millis(280);
 /// How long it takes to change size.
-const GROW: Duration = Duration::from_millis(300);
+const GROW: Duration = Duration::from_millis(380);
+/// How long the mouse has to stay on it before it grows. Passing over it does nothing.
+const HOVER: Duration = Duration::from_millis(150);
+/// How long the mouse has to be gone before it shrinks. It may slip off for a moment.
+const LEAVE: Duration = Duration::from_millis(500);
 /// How far the overlay slides while it fades in.
 const SLIDE: f32 = 14.0;
 /// Radians per second.
@@ -117,6 +125,10 @@ struct App {
     drawn: Option<Layout>,
     /// When the pop-up goes away by itself.
     hide_at: Option<Instant>,
+    /// The mouse is on the overlay.
+    over: Option<Over>,
+    /// When the big size shrinks, after the mouse has left it.
+    shrink_at: Option<Instant>,
     /// Until when the pop-up shows the volume. A pop-up that closes keeps showing it.
     show_volume: Option<Instant>,
     /// Title and artist, to notice a new song.
@@ -127,8 +139,19 @@ struct App {
     spin: f32,
     spot: Spot,
     last_frame: Instant,
+    /// It fades or changes size, so `main` draws a frame for every picture of the screen.
+    animating: bool,
     /// The last frame that drew more than the moving parts.
     last_full_frame: Instant,
+}
+
+#[derive(Clone, Copy)]
+struct Over {
+    /// Where the mouse came in. The overlay can also appear under a mouse that lies still.
+    from: (i32, i32),
+    /// When it grows. `None` until the mouse moves, and after it has grown or was clicked.
+    grow_at: Option<Instant>,
+    waiting: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -253,6 +276,8 @@ fn main() -> Result<()> {
             growth: None,
             drawn: None,
             hide_at: None,
+            over: None,
+            shrink_at: None,
             show_volume: None,
             song: Default::default(),
             phase: 0.0,
@@ -264,6 +289,7 @@ fn main() -> Result<()> {
                 opacity: 0.0,
             },
             last_frame: Instant::now(),
+            animating: false,
             last_full_frame: Instant::now(),
         };
         app.register_hotkeys();
@@ -288,8 +314,24 @@ fn main() -> Result<()> {
         update(window, true);
 
         let mut message = MSG::default();
-        while GetMessageW(&mut message, None, 0, 0).as_bool() {
-            DispatchMessageW(&message);
+        'running: loop {
+            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                if message.message == WM_QUIT {
+                    break 'running;
+                }
+                DispatchMessageW(&message);
+            }
+            if with_app(|app| app.animating) != Some(true) {
+                let _ = WaitMessage();
+                continue;
+            }
+            // Timers are too slow and uneven for this. While the screen is off, Windows may not
+            // wait here.
+            let before = Instant::now();
+            if DwmFlush().is_err() || before.elapsed() < Duration::from_micros(500) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            update(window, false);
         }
         tray::remove(window);
         // Free the drawing objects now. Doing it while the thread shuts down can hang.
@@ -444,11 +486,66 @@ impl App {
         self.hide_at = Some(Instant::now() + Duration::from_secs(seconds.into()));
     }
 
-    fn open(&mut self, kind: Kind) {
+    /// Changes between the small and the big size.
+    fn turn_into(&mut self, kind: Kind) {
         if self.opacity > 0.0 && self.settings.animations {
             self.growth = self.drawn.clone().map(|layout| (layout, 0.0));
         }
         self.kind = kind;
+        self.shrink_at = None;
+        // It only grows again after the mouse has left.
+        if let Some(over) = &mut self.over {
+            over.grow_at = None;
+            over.waiting = false;
+        }
+    }
+
+    /// Grows under the mouse and shrinks after it has left. Neither changes what the hotkey shows.
+    /// Returns when to look again.
+    fn resize_by_itself(&mut self, now: Instant) -> Option<Instant> {
+        // In a game the mouse is often hidden, but still somewhere on the screen.
+        let over = self.over.filter(|_| is_mouse_visible());
+        let busy = self.press.is_some() || self.menu_open;
+        if !self.shown {
+            self.shrink_at = None;
+            return None;
+        }
+        if busy {
+            self.shrink_at = self.shrink_at.map(|_| now + LEAVE);
+            return self.shrink_at;
+        }
+        match self.kind {
+            Kind::Popup => {
+                let grow_at = over.filter(|_| self.settings.grow_on_hover)?.grow_at?;
+                if now < grow_at {
+                    return Some(grow_at);
+                }
+                self.turn_into(Kind::Controls);
+                self.show_volume = None;
+                self.player.send(Command::Refresh);
+                None
+            }
+            Kind::Controls => {
+                if !self.settings.shrink_on_leave || over.is_some() {
+                    self.shrink_at = None;
+                    return None;
+                }
+                // The game took the mouse away.
+                if self.over.is_some() {
+                    self.shrink_at.get_or_insert(now + LEAVE);
+                }
+                let shrink_at = self.shrink_at?;
+                if now < shrink_at {
+                    return Some(shrink_at);
+                }
+                self.turn_into(Kind::Popup);
+                None
+            }
+        }
+    }
+
+    fn open(&mut self, kind: Kind) {
+        self.turn_into(kind);
         self.shown = true;
         self.hide_at = None;
         self.show_volume = None;
@@ -502,27 +599,31 @@ impl App {
         let now = Instant::now();
         let elapsed = now - self.last_frame;
         self.last_frame = now;
-        if self.press.is_some() || self.menu_open {
+        let hovered = self.settings.grow_on_hover && self.over.is_some() && is_mouse_visible();
+        if self.press.is_some() || self.menu_open || hovered {
             self.stay_longer();
         }
         if self.hide_at.is_some_and(|time| now >= time) {
             self.shown = false;
             self.hide_at = None;
         }
+        let old = self.kind;
+        let look_again = self.resize_by_itself(now);
         let volume_over = self.show_volume.is_some_and(|time| now >= time);
         if volume_over && self.stays_open() {
             self.show_volume = None;
         }
-        let changed = changed || volume_over;
+        let changed = changed || volume_over || self.kind != old;
 
+        // The first frame of an animation must not jump ahead.
+        let longest = if self.animating { 33 } else { 6 };
+        let step_time = elapsed.min(Duration::from_millis(longest)).as_secs_f32();
         let animate = self.settings.animations;
         let target = if self.shown { 1.0 } else { 0.0 };
         let fading = self.opacity != target;
         if animate {
-            // The first frame after a pause must not jump to the end.
-            let elapsed = elapsed.min(Duration::from_millis(33)).as_secs_f32();
             let time = if self.shown { FADE_IN } else { FADE_OUT };
-            let step = elapsed / time.as_secs_f32();
+            let step = step_time / time.as_secs_f32();
             self.opacity += (target - self.opacity).clamp(-step, step);
         } else {
             self.opacity = target;
@@ -530,6 +631,9 @@ impl App {
         if self.opacity == 0.0 && !self.shown {
             self.growth = None;
             self.show_volume = None;
+            self.over = None;
+            self.shrink_at = None;
+            self.animating = false;
             return Next {
                 visible: false,
                 raise: false,
@@ -566,11 +670,9 @@ impl App {
 
         let mut layout = self.layout(&state);
         if let Some((from, share)) = &mut self.growth {
-            let elapsed = elapsed.min(Duration::from_millis(33));
-            *share += elapsed.as_secs_f32() / GROW.as_secs_f32();
+            *share += step_time / GROW.as_secs_f32();
             if *share < 1.0 {
-                // Fast at first, then slower.
-                layout = Layout::between(from, &layout, 1.0 - (1.0 - *share).powi(3));
+                layout = Layout::between(from, &layout, spring(*share));
             } else {
                 self.growth = None;
             }
@@ -607,12 +709,15 @@ impl App {
             spin: self.spin,
             blurred,
             only_moving,
+            growing: self.growth.is_some(),
         };
         let moves = moving && (state.playing || self.swell > 0.0) && frame.moves();
         let _ = self.view.show(&frame, scale, self.spot);
 
-        let timer = if self.opacity != target || moves || self.growth.is_some() {
-            // Windows rounds this up to about 60 frames per second.
+        self.animating = self.opacity != target || self.growth.is_some();
+        let timer = if self.animating || moves {
+            // Windows rounds this up to about 60 frames per second. While `animating`, it only
+            // matters when a menu is open and `main` can't draw.
             Some(10)
         } else if state.playing || self.settings.competitive {
             // Competitive mode also has to notice when a game comes to the front.
@@ -620,10 +725,11 @@ impl App {
         } else {
             None
         };
-        // Wake up in time to hide the pop-up, or the volume in it.
-        let hide_in = self
-            .hide_at
-            .or(self.show_volume)
+        // Wake up in time to hide the pop-up or the volume in it, or to change size.
+        let wake_in = [self.hide_at.or(self.show_volume), look_again]
+            .into_iter()
+            .flatten()
+            .min()
             .map(|time| time.saturating_duration_since(now).as_millis() as u32 + 1);
         let glass = self.settings.style == Style::Glass && blurred;
         let glass = glass.then(|| {
@@ -644,9 +750,9 @@ impl App {
                 .filter(|panel| panel.active)
                 .map(|panel| panel.window),
             keep_order: self.menu_open,
-            timer: match (timer, hide_in) {
-                (Some(timer), Some(hide_in)) => Some(timer.min(hide_in)),
-                (timer, hide_in) => timer.or(hide_in),
+            timer: match (timer, wake_in) {
+                (Some(timer), Some(wake_in)) => Some(timer.min(wake_in)),
+                (timer, wake_in) => timer.or(wake_in),
             },
             glass,
         }
@@ -668,6 +774,11 @@ impl App {
 
     /// Returns true when a drag starts.
     fn mouse_down(&mut self, lparam: LPARAM) -> bool {
+        // It must not grow right after a click or a drag.
+        if let Some(over) = &mut self.over {
+            over.waiting = false;
+            over.grow_at = None;
+        }
         let mouse = self.on_screen(lparam);
         let (x, y) = self.in_layout(mouse);
         let layout = self.layout(&self.player.state());
@@ -726,6 +837,22 @@ impl App {
         if let (Some(_), Some(seconds)) = (self.hide_at, self.settings.popup_seconds) {
             self.hide_at = Some(Instant::now() + Duration::from_secs(seconds.into()));
         }
+    }
+
+    /// Returns true if the overlay has to look at the mouse again soon.
+    fn mouse_over(&mut self, mouse: (i32, i32)) -> bool {
+        let came_in = self.over.is_none();
+        let over = self.over.get_or_insert(Over {
+            from: mouse,
+            grow_at: None,
+            waiting: true,
+        });
+        let moves = over.waiting && over.from != mouse;
+        if moves {
+            over.waiting = false;
+            over.grow_at = Some(Instant::now() + HOVER);
+        }
+        (moves && self.settings.grow_on_hover) || (came_in && self.shrink_at.is_some())
     }
 
     fn mouse_moved(&mut self, lparam: LPARAM) {
@@ -890,6 +1017,16 @@ impl App {
                     None => "none".to_owned(),
                 };
                 self.save(&[("popup_seconds", text)]);
+            }
+            Change::GrowOnHover => {
+                self.settings.grow_on_hover ^= true;
+                let text = settings::name_in(&SWITCH, self.settings.grow_on_hover);
+                self.save(&[("grow_on_hover", text)]);
+            }
+            Change::ShrinkOnLeave => {
+                self.settings.shrink_on_leave ^= true;
+                let text = settings::name_in(&SWITCH, self.settings.shrink_on_leave);
+                self.save(&[("shrink_on_leave", text)]);
             }
             Change::Animations => {
                 self.settings.animations ^= true;
@@ -1117,9 +1254,25 @@ fn open_menu(window: HWND) {
     }
 }
 
+fn is_mouse_visible() -> bool {
+    let mut info = CURSORINFO {
+        cbSize: size_of::<CURSORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetCursorInfo(&mut info) }.is_ok() && info.flags.0 & CURSOR_SHOWING.0 != 0
+}
+
 fn quit(window: HWND, why: &str) {
     log::closed(why);
     let _ = unsafe { DestroyWindow(window) };
+}
+
+/// Starts softly, moves quickly and slows down for a long time, like a spring that doesn't bounce.
+/// From 0 to 1.
+fn spring(time: f32) -> f32 {
+    const STIFFNESS: f32 = 9.0;
+    let at = |time: f32| 1.0 - (1.0 + STIFFNESS * time) * (-STIFFNESS * time).exp();
+    at(time) / at(1.0)
 }
 
 fn redraw_panel() {
@@ -1136,7 +1289,14 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match message {
-        WM_TIMER => {}
+        WM_TIMER => {
+            let drawn = with_app(|app| {
+                app.animating && app.last_frame.elapsed() < Duration::from_millis(12)
+            });
+            if drawn == Some(true) {
+                return LRESULT(0);
+            }
+        }
         WM_PLAYER_CHANGED => {
             with_app(App::player_changed);
             redraw_panel();
@@ -1157,14 +1317,30 @@ unsafe extern "system" fn window_proc(
             }
         }
         WM_MOUSEMOVE => {
-            let dragging = with_app(|app| {
+            let mut leave = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: window,
+                ..Default::default()
+            };
+            let _ = unsafe { TrackMouseEvent(&mut leave) };
+            let matters = with_app(|app| {
                 app.mouse_moved(lparam);
-                app.press.is_some()
+                let mouse = app.on_screen(lparam);
+                app.mouse_over(mouse) || app.press.is_some()
             });
             // Nothing looks different when the mouse only passes over it.
-            if dragging != Some(true) {
+            if matters != Some(true) {
                 return LRESULT(0);
             }
+        }
+        WM_MOUSELEAVE => {
+            with_app(|app| {
+                // The pop-up gets its full time from here.
+                app.stay_longer();
+                app.over = None;
+                app.shrink_at = Some(Instant::now() + LEAVE);
+            });
         }
         WM_LBUTTONUP => {
             if with_app(App::release) == Some(true) {
@@ -1261,6 +1437,12 @@ unsafe extern "system" fn window_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn springs_from_0_to_1() {
+        assert_eq!((spring(0.0), spring(1.0)), (0.0, 1.0));
+        assert!((0..100).all(|at| spring(at as f32 / 100.0) < spring((at + 1) as f32 / 100.0)));
+    }
 
     #[test]
     fn finds_edges_and_corners() {
