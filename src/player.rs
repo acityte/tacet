@@ -1,30 +1,35 @@
 //! Controls Spotify from a worker thread, so a slow answer never freezes the overlay.
 
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use windows::Foundation::TypedEventHandler;
+use windows::Foundation::{AsyncOperationCompletedHandler, IAsyncOperation, TypedEventHandler};
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session,
     GlobalSystemMediaTransportControlsSessionManager as SessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
 };
 use windows::Media::MediaPlaybackAutoRepeatMode;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{ERROR_TIMEOUT, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
-use windows::core::Result;
+use windows::core::{Error, Result, RuntimeType};
 
 use crate::cover::Cover;
-use crate::volume;
+use crate::{log, volume};
 
 /// Sent to the window when the state has changed.
 pub const WM_PLAYER_CHANGED: u32 = WM_APP + 1;
 
 /// Windows counts media time in units of 100 ns.
 pub const SECOND: i64 = 10_000_000;
+
+/// How long Spotify gets to answer. A frozen Spotify never does.
+const PATIENCE: Duration = Duration::from_secs(2);
+/// How long to wait before trying again when something doesn't answer.
+const RETRY: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Command {
@@ -106,8 +111,12 @@ impl Player {
             window: window.0 as isize,
             commands: commands.clone(),
             state: Arc::clone(&state),
+            manager: None,
             session: None,
             cover: None,
+            old_cover: false,
+            frozen: false,
+            unreachable: false,
         };
         thread::spawn(move || worker.run(receiver));
         Self { commands, state }
@@ -126,59 +135,108 @@ struct Worker {
     window: isize,
     commands: Sender<Command>,
     state: Arc<Mutex<State>>,
+    /// `None` until Windows' media controls answer.
+    manager: Option<SessionManager>,
     session: Option<Subscription>,
     cover: Option<Arc<Cover>>,
+    /// Spotify was too slow to give the new cover.
+    old_cover: bool,
+    /// Spotify is running but doesn't answer.
+    frozen: bool,
+    /// Windows' media controls didn't answer, and the log says so.
+    unreachable: bool,
 }
 
 impl Worker {
     fn run(mut self, receiver: Receiver<Command>) {
-        let Ok(manager) = connect() else { return };
-        let commands = self.commands.clone();
-        let _ = manager.SessionsChanged(&TypedEventHandler::new(move |_, _| {
-            let _ = commands.send(Command::SessionsChanged);
-            Ok(())
-        }));
-
-        self.find_session(&manager);
+        // Without this nothing below works, and trying again would not help.
+        if let Err(error) = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() } {
+            return log::write(&format!("Can't control Spotify: {error}"));
+        }
+        self.find_session();
         self.publish();
-        while let Ok(first) = receiver.recv() {
+        loop {
+            let first = if self.manager.is_none() || self.frozen {
+                match receiver.recv_timeout(RETRY) {
+                    Err(RecvTimeoutError::Timeout) => Command::Refresh,
+                    Err(RecvTimeoutError::Disconnected) => return,
+                    Ok(command) => command,
+                }
+            } else {
+                let Ok(command) = receiver.recv() else { return };
+                command
+            };
             // Dragging a slider or changing song sends bursts. Publish once per burst.
             let mut burst = vec![first];
             burst.extend(receiver.try_iter());
+            if self.session.is_none() || burst.contains(&Command::SessionsChanged) {
+                self.find_session();
+            } else if burst.contains(&Command::SongChanged) {
+                // One new song sends this several times. The art is read once.
+                self.load_cover();
+            }
+            let mut answers = true;
             for (index, command) in burst.iter().enumerate() {
+                let is_volume = matches!(command, Command::SetVolume(_) | Command::ChangeVolume(_));
                 let replaced = matches!(command, Command::SetVolume(_))
                     && matches!(burst.get(index + 1), Some(Command::SetVolume(_)));
-                if replaced {
+                // Don't wait again for each key press while Spotify is frozen.
+                if replaced || !(answers || is_volume) {
                     continue;
                 }
-                match command {
-                    Command::SessionsChanged => self.find_session(&manager),
-                    // One new song sends this several times. The art is read once, below.
-                    Command::SongChanged => {}
-                    _ => {
-                        let _ = self.execute(*command);
-                    }
+                if let Err(error) = self.execute(*command) {
+                    answers = !is_timeout(&error);
                 }
-            }
-            if burst.contains(&Command::SongChanged) {
-                self.load_cover();
             }
             self.publish();
         }
     }
 
-    fn find_session(&mut self, manager: &SessionManager) {
-        self.session = spotify_session(manager)
-            .and_then(|session| Subscription::new(session, &self.commands).ok());
+    /// Also connects to Windows' media controls, the first time and when they were restarted.
+    fn find_session(&mut self) {
+        self.session = None;
+        let found = self.connect().and_then(|manager| spotify_session(&manager));
+        match found {
+            Ok(session) => {
+                if std::mem::take(&mut self.unreachable) {
+                    log::write("Windows' media controls answer again");
+                }
+                self.session =
+                    session.and_then(|session| Subscription::new(session, &self.commands).ok());
+            }
+            Err(error) => {
+                self.manager = None;
+                if !std::mem::replace(&mut self.unreachable, true) {
+                    log::write(&format!("Windows' media controls don't answer: {error}"));
+                }
+            }
+        }
         self.load_cover();
     }
 
+    fn connect(&mut self) -> Result<SessionManager> {
+        if let Some(manager) = &self.manager {
+            return Ok(manager.clone());
+        }
+        let manager = wait(SessionManager::RequestAsync()?)?;
+        let commands = self.commands.clone();
+        manager.SessionsChanged(&TypedEventHandler::new(move |_, _| {
+            let _ = commands.send(Command::SessionsChanged);
+            Ok(())
+        }))?;
+        self.manager = Some(manager.clone());
+        Ok(manager)
+    }
+
     fn load_cover(&mut self) {
-        self.cover = self
+        let cover = self
             .session
             .as_ref()
-            .and_then(|subscription| read_cover(&subscription.session).ok())
-            .map(Arc::new);
+            .map(|subscription| read_cover(&subscription.session));
+        self.old_cover = matches!(&cover, Some(Err(error)) if is_timeout(error));
+        if !self.old_cover {
+            self.cover = cover.and_then(Result::ok).map(Arc::new);
+        }
     }
 
     fn execute(&self, command: Command) -> Result<()> {
@@ -212,15 +270,36 @@ impl Worker {
             })?,
             _ => return Ok(()),
         };
-        accepted.join().map(|_| ())
+        wait(accepted).map(|_| ())
     }
 
-    fn publish(&self) {
-        let mut state = self
+    fn publish(&mut self) {
+        let read = self
             .session
             .as_ref()
-            .and_then(|subscription| read(&subscription.session).ok())
-            .unwrap_or_default();
+            .map(|subscription| read(&subscription.session));
+        let frozen = matches!(&read, Some(Err(error)) if is_timeout(error));
+        if std::mem::replace(&mut self.frozen, frozen) != frozen {
+            log::write(if frozen {
+                "Spotify doesn't answer"
+            } else {
+                "Spotify answers again"
+            });
+        }
+        let mut state = match read {
+            Some(Ok(state)) => state,
+            // Keep showing the song while Spotify is frozen.
+            Some(Err(_)) if frozen => self.state.lock().unwrap().clone(),
+            Some(Err(_)) => {
+                // This session is gone. The next command looks for a new one.
+                self.session = None;
+                State::default()
+            }
+            None => State::default(),
+        };
+        if self.old_cover && !frozen {
+            self.load_cover();
+        }
         state.volume = volume::get();
         state.cover = self.cover.clone();
         *self.state.lock().unwrap() = state;
@@ -229,23 +308,38 @@ impl Worker {
     }
 }
 
-fn connect() -> Result<SessionManager> {
-    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
-    SessionManager::RequestAsync()?.join()
+/// Like `join`, but gives up after a while.
+fn wait<T: RuntimeType + 'static>(operation: IAsyncOperation<T>) -> Result<T> {
+    let (sender, receiver) = mpsc::channel();
+    // `when` would read the result too, and some results can only be read once.
+    operation.SetCompleted(&AsyncOperationCompletedHandler::new(move |_, _| {
+        let _ = sender.send(());
+        Ok(())
+    }))?;
+    if receiver.recv_timeout(PATIENCE).is_err() {
+        let _ = operation.Cancel();
+        return Err(Error::from_hresult(ERROR_TIMEOUT.to_hresult()));
+    }
+    // It has finished, so this doesn't wait.
+    operation.join()
 }
 
-fn spotify_session(manager: &SessionManager) -> Option<Session> {
-    manager.GetSessions().ok()?.into_iter().find(|session| {
+fn is_timeout(error: &Error) -> bool {
+    error.code() == ERROR_TIMEOUT.to_hresult()
+}
+
+fn spotify_session(manager: &SessionManager) -> Result<Option<Session>> {
+    Ok(manager.GetSessions()?.into_iter().find(|session| {
         session
             .SourceAppUserModelId()
             .is_ok_and(|id| id.to_string_lossy().contains("Spotify"))
-    })
+    }))
 }
 
 fn read(session: &Session) -> Result<State> {
     let playback = session.GetPlaybackInfo()?;
     let timeline = session.GetTimelineProperties()?;
-    let song = session.TryGetMediaPropertiesAsync()?.join()?;
+    let song = wait(session.TryGetMediaPropertiesAsync()?)?;
     // Shuffle and repeat are optional in Windows. A missing value counts as off.
     let repeat = playback.AutoRepeatMode().and_then(|mode| mode.Value());
     Ok(State {
@@ -271,8 +365,8 @@ fn read(session: &Session) -> Result<State> {
 }
 
 fn read_cover(session: &Session) -> Result<Cover> {
-    let song = session.TryGetMediaPropertiesAsync()?.join()?;
-    Cover::decode(&song.Thumbnail()?.OpenReadAsync()?.join()?)
+    let song = wait(session.TryGetMediaPropertiesAsync()?)?;
+    Cover::decode(&wait(song.Thumbnail()?.OpenReadAsync()?)?)
 }
 
 /// A Spotify session that asks for a refresh when something changes.

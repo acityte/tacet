@@ -4,6 +4,7 @@
 mod cover;
 mod glass;
 mod layout;
+mod log;
 mod motion;
 mod paint;
 mod panel;
@@ -35,12 +36,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, FindWindowW,
     GetCursorPos, GetMessageW, HICON, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_SIZENESW, IDC_SIZENS,
     IDC_SIZENWSE, IDC_SIZEWE, KillTimer, LoadCursorW, MA_NOACTIVATE, MB_ICONWARNING, MSG,
-    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_HIDE,
-    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor,
-    SetTimer, SetWindowPos, ShowWindow, WM_APP, WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    MessageBoxW, PBT_APMRESUMEAUTOMATIC, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SW_HIDE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetTimer, SetWindowPos, ShowWindow, WM_APP,
+    WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
+    WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_POWERBROADCAST,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
@@ -224,6 +226,7 @@ fn main() -> Result<()> {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
 
         let settings = settings::load();
+        log::start();
         let window = create_window()?;
         let view = View::new(window)?;
         let icon = tray::icon(&view.painter, 32)?;
@@ -412,6 +415,12 @@ impl App {
         self.shown && self.hide_at.is_none()
     }
 
+    /// Motion and live blur over a game can make Windows show the game's frames later.
+    /// Competitive mode does without both.
+    fn is_plain(&self) -> bool {
+        self.settings.competitive && place::is_game_in_front()
+    }
+
     /// Shows the small overlay for a moment. Leaves the controls alone if they are open.
     fn pop_up(&mut self) {
         let Some(seconds) = self.settings.popup_seconds else {
@@ -538,7 +547,10 @@ impl App {
             self.last_full_frame = now;
         }
         let wanted = if state.playing { 1.0 } else { 0.0 };
-        if animate {
+        let plain = self.is_plain();
+        let blurred = self.blurred && !plain;
+        let moving = animate && !plain;
+        if moving {
             let elapsed = elapsed.min(Duration::from_millis(33)).as_secs_f32();
             let time = if state.playing { RISE } else { CALM };
             let step = elapsed / time.as_secs_f32();
@@ -546,7 +558,7 @@ impl App {
         } else {
             self.swell = wanted;
         }
-        if animate && (state.playing || self.swell > 0.0) {
+        if moving && (state.playing || self.swell > 0.0) {
             let elapsed = elapsed.min(Duration::from_millis(100)).as_secs_f32();
             self.phase = (self.phase + elapsed * WAVE_SPEED) % TAU;
             self.spin = (self.spin + elapsed * DISC_SPEED) % TAU;
@@ -593,16 +605,17 @@ impl App {
             // Slow at both ends.
             swell: self.swell * self.swell * (3.0 - 2.0 * self.swell),
             spin: self.spin,
-            blurred: self.blurred,
+            blurred,
             only_moving,
         };
-        let moves = animate && (state.playing || self.swell > 0.0) && frame.moves();
+        let moves = moving && (state.playing || self.swell > 0.0) && frame.moves();
         let _ = self.view.show(&frame, scale, self.spot);
 
         let timer = if self.opacity != target || moves || self.growth.is_some() {
             // Windows rounds this up to about 60 frames per second.
             Some(10)
-        } else if state.playing {
+        } else if state.playing || self.settings.competitive {
+            // Competitive mode also has to notice when a game comes to the front.
             Some(CLOCK_STEP.as_millis() as u32)
         } else {
             None
@@ -612,7 +625,7 @@ impl App {
             .hide_at
             .or(self.show_volume)
             .map(|time| time.saturating_duration_since(now).as_millis() as u32 + 1);
-        let glass = self.settings.style == Style::Glass && self.blurred;
+        let glass = self.settings.style == Style::Glass && blurred;
         let glass = glass.then(|| {
             let radius = Style::Glass.look().panel_radius * layout.scale;
             glass::Shape {
@@ -892,6 +905,11 @@ impl App {
                 let text = settings::name_in(&SWITCH, self.settings.locked);
                 self.save(&[("locked", text)]);
             }
+            Change::Competitive => {
+                self.settings.competitive ^= true;
+                let text = settings::name_in(&SWITCH, self.settings.competitive);
+                self.save(&[("competitive", text)]);
+            }
             Change::Hotkey(index, hotkey) => {
                 self.settings.hotkeys[index] = hotkey;
                 let text = hotkey.map_or("none".to_owned(), |hotkey| hotkey.to_string());
@@ -1051,9 +1069,7 @@ fn panel_pressed(press: PanelPress) {
         return;
     };
     match press {
-        PanelPress::Quit => {
-            let _ = unsafe { DestroyWindow(window) };
-        }
+        PanelPress::Quit => quit(window, "the Quit button in the settings"),
         PanelPress::WindowsColors => unsafe {
             ShellExecuteW(
                 None,
@@ -1069,13 +1085,17 @@ fn panel_pressed(press: PanelPress) {
 }
 
 fn open_menu(window: HWND) {
-    let Some((shown, locked)) = with_app(|app| {
+    let Some((shown, locked, competitive)) = with_app(|app| {
         app.menu_open = true;
-        (app.stays_open(), app.settings.locked)
+        (
+            app.stays_open(),
+            app.settings.locked,
+            app.settings.competitive,
+        )
     }) else {
         return;
     };
-    let choice = tray::menu(window, shown, locked);
+    let choice = tray::menu(window, shown, locked, competitive);
     with_app(|app| app.menu_open = false);
     match choice {
         Some(Choice::Toggle) => {
@@ -1086,12 +1106,20 @@ fn open_menu(window: HWND) {
             with_app(|app| app.apply(Change::Locked));
             redraw_panel();
         }
-        Some(Choice::Settings) => open_settings(window),
-        Some(Choice::Quit) => {
-            let _ = unsafe { DestroyWindow(window) };
+        Some(Choice::Competitive) => {
+            with_app(|app| app.apply(Change::Competitive));
+            update(window, true);
+            redraw_panel();
         }
+        Some(Choice::Settings) => open_settings(window),
+        Some(Choice::Quit) => quit(window, "Quit in the menu"),
         None => {}
     }
+}
+
+fn quit(window: HWND, why: &str) {
+    log::closed(why);
+    let _ = unsafe { DestroyWindow(window) };
 }
 
 fn redraw_panel() {
@@ -1174,7 +1202,8 @@ unsafe extern "system" fn window_proc(
                 }
             });
         }
-        WM_DISPLAYCHANGE => {
+        // Another resolution or display scaling, or a screen was plugged in or out.
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
             with_app(|app| {
                 app.screen = app
                     .settings
@@ -1192,6 +1221,24 @@ unsafe extern "system" fn window_proc(
                 return LRESULT(0);
             }
             redraw_panel();
+        }
+        WM_POWERBROADCAST => {
+            if wparam.0 as u32 == PBT_APMRESUMEAUTOMATIC {
+                log::write("The PC woke up");
+                with_app(|app| app.player.send(Command::SessionsChanged));
+            }
+            return LRESULT(1);
+        }
+        WM_CLOSE => {
+            quit(window, "Windows or another program asked for it");
+            return LRESULT(0);
+        }
+        WM_ENDSESSION => {
+            // Windows ends the program right after this.
+            if wparam.0 != 0 {
+                log::closed("Windows is shutting down or signing out");
+            }
+            return LRESULT(0);
         }
         WM_DESTROY => {
             unsafe { PostQuitMessage(0) };

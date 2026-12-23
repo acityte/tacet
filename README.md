@@ -25,6 +25,19 @@ Right-click the overlay or use the icon near the clock. Changes show right away.
 
 ![The settings window, with styles, sizes, song bars, position and hotkeys](docs/settings.png)
 
+## Competitive mode
+
+Motion and live blur on top of a game can make Windows show the game's frames a few milliseconds later. Turn on Competitive mode, in the settings or the right-click menu, and Tacet holds still and drops the blur while a game fills the screen.
+
+Typical time until a frame shows, measured with PresentMon on one PC (RTX 4070 laptop, Windows 11):
+
+| | Tacet hidden | Shown | Shown in Competitive mode |
+| --- | --- | --- | --- |
+| Minecraft with shaders, Tint | 18.4 ms | 24.1 ms | 18.6 ms |
+| Rainbow Six Siege, Glass | 6.3 ms | 7.0 ms | 6.2 ms |
+
+These are medians. In Siege, the slowest 1% of frames went from 8 ms to 16 ms with live blur, and back to 8 ms in Competitive mode.
+
 ## Hotkeys
 
 | Action | Default |
@@ -58,7 +71,7 @@ You need Windows and the Spotify desktop app. Tacet is developed and tested on W
 - **Use borderless or windowed mode.** Tacet can't show over a game in exclusive fullscreen.
 - **It stays out of your game.** Tacet is a normal window on top. It doesn't inject code or read game data. Anti-cheat rules differ per game, so check them if you're unsure.
 - **Glass needs transparency effects** turned on in Windows for its blur. Without them, it draws a clear dark glass.
-- Settings are saved in `%APPDATA%\Tacet\settings.txt`.
+- Settings are saved in `%APPDATA%\Tacet\settings.txt`. `log.txt` next to it says when Tacet started and why it closed. It never leaves your PC.
 
 Tacet is still in development, so expect rough edges.
 

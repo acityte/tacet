@@ -25,6 +25,7 @@ pub const WM_TRAY: u32 = WM_APP + 2;
 pub enum Choice {
     Toggle,
     Lock,
+    Competitive,
     Settings,
     Quit,
 }
@@ -56,8 +57,14 @@ pub fn remove(window: HWND) {
 }
 
 /// Opens the menu at the mouse and waits for a choice.
-pub fn menu(window: HWND, shown: bool, locked: bool) -> Option<Choice> {
-    let choices = [Choice::Toggle, Choice::Lock, Choice::Settings, Choice::Quit];
+pub fn menu(window: HWND, shown: bool, locked: bool, competitive: bool) -> Option<Choice> {
+    let choices = [
+        Choice::Toggle,
+        Choice::Lock,
+        Choice::Competitive,
+        Choice::Settings,
+        Choice::Quit,
+    ];
     unsafe {
         let menu = CreatePopupMenu().ok()?;
         let _ = AppendMenuW(
@@ -72,9 +79,11 @@ pub fn menu(window: HWND, shown: bool, locked: bool) -> Option<Choice> {
             w!("Lock position")
         };
         let _ = AppendMenuW(menu, MF_STRING, 2, lock);
-        let _ = AppendMenuW(menu, MF_STRING, 3, w!("Settings"));
+        let checked = if competitive { MF_CHECKED } else { MF_STRING };
+        let _ = AppendMenuW(menu, checked, 3, w!("Competitive mode"));
+        let _ = AppendMenuW(menu, MF_STRING, 4, w!("Settings"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        let _ = AppendMenuW(menu, MF_STRING, 4, w!("Quit Tacet"));
+        let _ = AppendMenuW(menu, MF_STRING, 5, w!("Quit Tacet"));
         let mut mouse = POINT::default();
         let _ = GetCursorPos(&mut mouse);
         // Without this, the menu stays open when the user clicks somewhere else.

@@ -38,16 +38,16 @@ use crate::tray;
 use crate::view::{Frame, Picture};
 
 const WIDTH: f32 = 880.0;
-const HEIGHT: f32 = 680.0;
+const HEIGHT: f32 = 722.0;
 const EDGE: f32 = 28.0;
 /// Where the second column starts.
 const RIGHT: f32 = 484.0;
 const ROWS_TOP: f32 = 312.0;
 const PLACE_FIELD: Rect = rect(
     156.0,
-    ROWS_TOP + 5.0 * 42.0,
+    ROWS_TOP + 6.0 * 42.0,
     316.0,
-    ROWS_TOP + 5.0 * 42.0 + 30.0,
+    ROWS_TOP + 6.0 * 42.0 + 30.0,
 );
 const TILE: (f32, f32) = (197.0, 74.0);
 
@@ -65,6 +65,7 @@ pub enum Change {
     Animations,
     Place(Place),
     Locked,
+    Competitive,
     /// Index in `ACTIONS`.
     Hotkey(usize, Option<Hotkey>),
 }
@@ -174,6 +175,11 @@ fn items(info: &Info, capturing: Option<usize>) -> Vec<Item> {
         press: Press::Change(Change::Animations),
         look: Look::Switch(settings.animations),
     });
+    items.push(Item {
+        area: rect(156.0, row(5) + 4.0, 196.0, row(5) + 26.0),
+        press: Press::Change(Change::Competitive),
+        look: Look::Switch(settings.competitive),
+    });
     let place = place_index(settings).map_or("Your own spot", |index| PLACES[index].0);
     items.push(Item {
         area: PLACE_FIELD,
@@ -181,13 +187,13 @@ fn items(info: &Info, capturing: Option<usize>) -> Vec<Item> {
         look: Look::Dropdown(place),
     });
     items.push(Item {
-        area: rect(156.0, row(6) + 4.0, 196.0, row(6) + 26.0),
+        area: rect(156.0, row(7) + 4.0, 196.0, row(7) + 26.0),
         press: Press::Change(Change::Locked),
         look: Look::Switch(settings.locked),
     });
     if settings.style == Style::Glass && !info.blurred {
         items.push(Item {
-            area: rect(RIGHT, 636.0, RIGHT + 176.0, 664.0),
+            area: rect(RIGHT, HEIGHT - 44.0, RIGHT + 176.0, HEIGHT - 16.0),
             press: Press::WindowsColors,
             look: Look::Button("Open Windows settings"),
         });
@@ -207,7 +213,12 @@ fn items(info: &Info, capturing: Option<usize>) -> Vec<Item> {
         });
     }
     items.push(Item {
-        area: rect(WIDTH - EDGE - 96.0, 636.0, WIDTH - EDGE, 664.0),
+        area: rect(
+            WIDTH - EDGE - 96.0,
+            HEIGHT - 44.0,
+            WIDTH - EDGE,
+            HEIGHT - 16.0,
+        ),
         press: Press::Quit,
         look: Look::Button("Quit Tacet"),
     });
@@ -417,6 +428,7 @@ impl Panel {
             "Song bar",
             "Pop-up time",
             "Animations",
+            "Competitive",
             "Position",
             "Lock position",
         ];
@@ -431,6 +443,10 @@ impl Panel {
         };
         text(&time, middle, rect(186.0, top, 246.0, top + 30.0), 0.94);
 
+        let top = ROWS_TOP + 5.0 * 42.0;
+        let area = rect(210.0, top, RIGHT - 10.0, top + 30.0);
+        text("No motion or live blur in games", small, area, 0.6);
+
         let hints = [
             "New songs pop up small. Click the overlay to switch between small and big.",
             if info.settings.locked {
@@ -440,14 +456,14 @@ impl Panel {
             },
         ];
         for (index, hint) in hints.into_iter().enumerate() {
-            let top = 608.0 + index as f32 * 18.0;
+            let top = HEIGHT - 72.0 + index as f32 * 18.0;
             text(hint, small, rect(EDGE, top, RIGHT - 10.0, top + 18.0), 0.6);
         }
         if info.settings.style == Style::Glass && !info.blurred {
             text(
                 "Glass can't blur the game: Windows transparency effects are off.",
                 small,
-                rect(EDGE, 648.0, RIGHT - 10.0, 668.0),
+                rect(EDGE, HEIGHT - 32.0, RIGHT - 10.0, HEIGHT - 12.0),
                 0.94,
             );
         }

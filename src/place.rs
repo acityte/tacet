@@ -3,9 +3,12 @@
 use windows::Win32::Foundation::{LPARAM, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
-    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MONITORINFOEXW, MonitorFromPoint,
+    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MONITORINFOEXW, MonitorFromPoint, MonitorFromWindow,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClassNameW, GetForegroundWindow, GetWindowRect, IsZoomed,
+};
 use windows::core::BOOL;
 
 /// Gap to the screen edges that the overlay snaps to, in pixels at 100% display scaling.
@@ -66,6 +69,38 @@ fn all() -> Vec<HMONITOR> {
         let _ = EnumDisplayMonitors(None, None, Some(add), LPARAM(&raw mut list as isize));
     }
     list
+}
+
+/// Whether the window the user is in fills its whole screen, like a borderless game.
+/// It only looks at the window from outside. A video in full screen counts too.
+pub fn is_game_in_front() -> bool {
+    unsafe {
+        let window = GetForegroundWindow();
+        let mut area = RECT::default();
+        // A maximized window can fill the screen too when the taskbar hides itself.
+        if window.is_invalid()
+            || IsZoomed(window).as_bool()
+            || GetWindowRect(window, &mut area).is_err()
+        {
+            return false;
+        }
+        let mut class = [0; 32];
+        let length = GetClassNameW(window, &mut class) as usize;
+        let class = String::from_utf16_lossy(&class[..length]);
+        // The desktop.
+        if class == "Progman" || class == "WorkerW" {
+            return false;
+        }
+        let screen = Screen::read(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST));
+        covers(&area, &screen.area)
+    }
+}
+
+fn covers(area: &RECT, screen: &RECT) -> bool {
+    area.left <= screen.left
+        && area.top <= screen.top
+        && area.right >= screen.right
+        && area.bottom >= screen.bottom
 }
 
 /// A position that works for any size: 0 is the left or top edge, 1 the right or bottom edge.
@@ -152,6 +187,21 @@ impl Place {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_game_covers_its_whole_screen() {
+        let rect = |left, top, right, bottom| RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let screen = rect(-1920, 0, 0, 1080);
+        assert!(covers(&screen, &screen));
+        // Some borderless modes are a little too big.
+        assert!(covers(&rect(-1922, 0, 0, 1082), &screen));
+        assert!(!covers(&rect(-1920, 0, 0, 1040), &screen));
+    }
 
     const SIZE_A: SIZE = SIZE { cx: 340, cy: 116 };
     const SIZE_B: SIZE = SIZE { cx: 270, cy: 66 };

@@ -82,7 +82,7 @@ repeat = none
 ";
 
 /// Each one is added to files from before it existed.
-const LOOK_DEFAULTS: [(&str, &str); 10] = [
+const LOOK_DEFAULTS: [(&str, &str); 11] = [
     (
         "style",
         "
@@ -141,6 +141,13 @@ popup_seconds = 4
         "
 # Moving wave and fades: on or off
 animations = on
+",
+    ),
+    (
+        "competitive",
+        "
+# No motion and no live blur while a game fills the screen: on or off
+competitive = off
 ",
     ),
 ];
@@ -210,6 +217,8 @@ pub struct Settings {
     pub opens: Kind,
     /// Dragging doesn't move or resize the overlay.
     pub locked: bool,
+    /// No motion and no live blur while a game is in front.
+    pub competitive: bool,
     pub place: Place,
     /// `None` is the main screen.
     pub screen: Option<String>,
@@ -230,6 +239,7 @@ impl Default for Settings {
             controls_size: Shape::Standard.size(Style::default()),
             opens: Kind::Controls,
             locked: false,
+            competitive: false,
             place: Place::default(),
             screen: None,
             popup_seconds: Some(4),
@@ -263,7 +273,8 @@ pub fn save(values: &[(&str, String)]) -> io::Result<()> {
     fs::write(folder()?.join("settings.txt"), text)
 }
 
-fn folder() -> io::Result<PathBuf> {
+/// Where Tacet keeps its files.
+pub fn folder() -> io::Result<PathBuf> {
     let folder = env::var_os("APPDATA").ok_or(io::ErrorKind::NotFound)?;
     Ok(PathBuf::from(folder).join("Tacet"))
 }
@@ -360,6 +371,9 @@ impl Settings {
                 self.animations = named(&SWITCH, value).ok_or(unknown("on or off"))?;
             }
             "locked" => self.locked = named(&SWITCH, value).ok_or(unknown("on or off"))?,
+            "competitive" => {
+                self.competitive = named(&SWITCH, value).ok_or(unknown("on or off"))?
+            }
             _ => {
                 let index = ACTIONS
                     .iter()
@@ -490,10 +504,11 @@ mod tests {
         assert_eq!(settings.animations, defaults.animations);
         assert_eq!(settings.opens, defaults.opens);
         assert_eq!(settings.locked, defaults.locked);
+        assert_eq!(settings.competitive, defaults.competitive);
 
         let settings = parse(
             "style = Pixel\nbar = Blocks\npopup_size = 300 x 80\nposition = 0.5, 0.25\n\
-             screen = \\\\.\\DISPLAY2\npopup_seconds = none\nanimations = Off\nopens = pop-up\nlocked = on",
+             screen = \\\\.\\DISPLAY2\npopup_seconds = none\nanimations = Off\nopens = pop-up\nlocked = on\ncompetitive = on",
         );
         assert!(settings.problems.is_empty(), "{:?}", settings.problems);
         assert_eq!(settings.style, Style::Pixel);
@@ -502,11 +517,11 @@ mod tests {
         assert_eq!(settings.place, Place { x: 0.5, y: 0.25 });
         assert_eq!(settings.screen.as_deref(), Some("\\\\.\\DISPLAY2"));
         assert_eq!(settings.popup_seconds, None);
-        assert!(!settings.animations && settings.locked);
+        assert!(!settings.animations && settings.locked && settings.competitive);
         assert_eq!(settings.opens, Kind::Popup);
 
-        let bad = "style = x\nbar = x\npopup_size = 0x9\nposition = NaN, 0\npopup_seconds = 0\nanimations = x\nopens = x\nlocked = x";
-        assert_eq!(parse(bad).problems.len(), 8);
+        let bad = "style = x\nbar = x\npopup_size = 0x9\nposition = NaN, 0\npopup_seconds = 0\nanimations = x\nopens = x\nlocked = x\ncompetitive = x";
+        assert_eq!(parse(bad).problems.len(), 9);
     }
 
     #[test]

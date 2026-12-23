@@ -4,8 +4,8 @@ use std::ptr;
 
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Media::Audio::{
-    DEVICE_STATE_ACTIVE, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator,
-    ISimpleAudioVolume, MMDeviceEnumerator, eRender,
+    DEVICE_STATE_ACTIVE, IAudioSessionControl2, IAudioSessionManager2, IMMDevice,
+    IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, eRender,
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::System::Threading::{
@@ -55,23 +55,28 @@ fn spotify_sessions() -> Result<Vec<ISimpleAudioVolume>> {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let devices = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
-        for device in 0..devices.GetCount()? {
-            let Ok(manager) = devices
-                .Item(device)?
-                .Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)
-            else {
-                continue;
-            };
-            let sessions = manager.GetSessionEnumerator()?;
-            for index in 0..sessions.GetCount()? {
-                let control: IAudioSessionControl2 = sessions.GetSession(index)?.cast()?;
-                if control.GetProcessId().is_ok_and(is_spotify) {
-                    found.push(control.cast()?);
-                }
-            }
+        for index in 0..devices.GetCount()? {
+            // A headset can be unplugged at any moment. That must not hide the other devices.
+            let _ = devices
+                .Item(index)
+                .and_then(|device| add_spotify_sessions(&device, &mut found));
         }
     }
     Ok(found)
+}
+
+fn add_spotify_sessions(device: &IMMDevice, found: &mut Vec<ISimpleAudioVolume>) -> Result<()> {
+    unsafe {
+        let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
+        let sessions = manager.GetSessionEnumerator()?;
+        for index in 0..sessions.GetCount()? {
+            let control: IAudioSessionControl2 = sessions.GetSession(index)?.cast()?;
+            if control.GetProcessId().is_ok_and(is_spotify) {
+                found.push(control.cast()?);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn is_spotify(process_id: u32) -> bool {
