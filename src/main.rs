@@ -252,7 +252,7 @@ fn main() -> Result<()> {
         log::start();
         let window = create_window()?;
         let view = View::new(window)?;
-        let icon = tray::icon(&view.painter, 32)?;
+        let icon = tray::icon()?;
         let mut app = App {
             window,
             icon,

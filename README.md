@@ -59,7 +59,18 @@ You can change all of them in the settings.
 
 ## Install
 
-There is no download yet. To build it yourself, install [Rust](https://rustup.rs) and run:
+1. Download `TacetSetup` from the [latest release](https://github.com/acityte/tacet/releases/latest).
+2. Open it. It installs only for you and needs no administrator.
+
+Tacet isn't signed yet, so Windows may say it "protected your PC". Click **More info**, then **Run anyway**. If Smart App Control is on, it can block Tacet without that choice. Each release lists a SHA-256 hash, so you can check your download.
+
+You need 64-bit Windows and the Spotify desktop app. Tacet is developed and tested on Windows 11. The installer also runs on Windows 10 (1809 or newer), but nobody has tested Tacet there yet.
+
+To remove it, uninstall Tacet in the Windows settings. Your own settings stay in `%APPDATA%\Tacet`; delete that folder too if you don't need them.
+
+### Build it yourself
+
+Install [Rust](https://rustup.rs) with the Visual Studio C++ build tools, and run:
 
 ```
 git clone https://github.com/acityte/tacet
@@ -67,15 +78,14 @@ cd tacet
 cargo build --release
 ```
 
-Then open `target\release\tacet.exe`.
-
-You need Windows and the Spotify desktop app. Tacet is developed and tested on Windows 11.
+Then open `target\release\tacet.exe`. To make the installer, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and run `installer\build.ps1` in PowerShell 7.
 
 ## Good to know
 
 - **Use borderless or windowed mode.** Tacet can't show over a game in exclusive fullscreen.
 - **It stays out of your game.** Tacet is a normal window on top. It doesn't inject code or read game data. Anti-cheat rules differ per game, so check them if you're unsure.
 - **Glass needs transparency effects** turned on in Windows for its blur. Without them, it draws a clear dark glass.
+- **It stays offline.** Tacet never connects to the internet, and it doesn't update itself. New versions are on the release page.
 - Settings are saved in `%APPDATA%\Tacet\settings.txt`. `log.txt` next to it says when Tacet started and why it closed. It never leaves your PC.
 
 Tacet is still in development, so expect rough edges.
