@@ -15,7 +15,7 @@ The overlay appears for a few seconds when a new song starts, then fades out. Pr
 - Spotify volume control that does not affect the volume of your game
 - Eight styles, several of which take their colors from the album cover
 - Free positioning and resizing, with a lock to prevent accidental changes
-- Competitive mode, which removes the overlay's effect on frame delay in the games tested
+- Competitive mode, which keeps added frame delay to a minimum by stopping motion and blur
 - Works through the Spotify desktop app, with no login and no internet connection of its own
 
 Tacet typically uses 15 to 25 MB of memory. CPU use is close to zero while the overlay is hidden, and 2 to 5% of one core while the song bar is animated at normal sizes.
