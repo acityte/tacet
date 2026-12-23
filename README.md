@@ -1,49 +1,36 @@
 # Tacet
 
-A small, good-looking Spotify overlay for Windows. It sits on top of your game, so you can skip a song without tabbing out.
+A small Spotify overlay for Windows that sits on top of your game. I wanted to skip songs without tabbing out, and I never liked how the Xbox Game Bar one looks, so I made my own.
 
 ![The eight styles of Tacet: Tint, Glass, Split, Bare, Receiver, Terminal, Record and Pixel](docs/styles.png)
 
-When a new song starts, Tacet pops up for a few seconds and fades away. Press `Alt+P` to bring it up with all the controls.
+It pops up for a few seconds when a new song starts, then fades away. If you want the controls, press `Alt+P`. From there you can play, skip, seek, shuffle, repeat and change the volume, and that volume is only Spotify's, so your game stays as loud as it was.
 
-- **Eight styles.** Several take their colors from the album cover.
-- **Hotkeys and buttons.** Play, skip, seek, shuffle, repeat and volume, without leaving the game.
-- **Its own volume.** Turns Spotify up or down and leaves the game alone.
-- **Any size, any spot.** Drag it to move it, drag its edges to resize it, then lock it in place.
-- **Light.** Usually 15 to 25 MB of memory. Close to no CPU while hidden, and 2 to 5% of one core while the wave moves at normal sizes.
-- **No login.** It talks to the Spotify desktop app through Windows, so it needs no account access.
+There are eight styles, and several of them pick up their colors from the album cover. You can drag the overlay anywhere, pull its edges to resize it, and lock it once it's where you want it.
 
-## Sizes
+You don't have to log in to anything. Tacet talks to the Spotify desktop app through Windows and never goes online itself. It usually takes 15 to 25 MB of memory. While it's hidden it uses almost no CPU, and with the wave moving it's around 2 to 5% of one core at normal sizes.
 
-New songs pop up small. Click the overlay to switch between small and big.
+## Install
 
-Don't want to click? Turn these on in the settings:
+Grab `TacetSetup` from the [latest release](https://github.com/acityte/tacet/releases/latest) and run it. It doesn't need admin rights.
 
-- **Grow on hover:** it grows when you point at it.
-- **Shrink on leave:** it shrinks again half a second after the mouse leaves.
+Windows will probably warn you that it "protected your PC", because I haven't signed the installer yet. Click **More info**, then **Run anyway**. If you have Smart App Control turned on, it may block Tacet completely, and there's no button to get past that. The SHA-256 hash is on the release page if you want to check your download.
+
+You need 64-bit Windows and the Spotify desktop app. I've only tested it on Windows 11. The installer will also run on Windows 10 (1809 or newer), but I don't know how well Tacet works there.
+
+## Using it
+
+New songs show up in the small size. Click the overlay to make it big, and click again to shrink it.
 
 ![Tacet as a strip, compact, standard and as a card](docs/sizes.png)
 
-## Settings
+If you'd rather not click, turn on "Grow on hover" and "Shrink on leave" in the settings. Then it opens when you point at it and closes half a second after your mouse leaves.
 
-Right-click the overlay or use the icon near the clock. Changes show right away.
+To get to the settings, right-click the overlay or click the icon near the clock.
 
 ![The settings window, with styles, sizes, song bars, position and hotkeys](docs/settings.png)
 
-## Competitive mode
-
-Motion and live blur on top of a game can make Windows show the game's frames a few milliseconds later. Turn on Competitive mode, in the settings or the right-click menu, and Tacet holds still and drops the blur while a game fills the screen.
-
-Typical time until a frame shows, measured with PresentMon on one PC (RTX 4070 laptop, Windows 11):
-
-| | Tacet hidden | Shown | Shown in Competitive mode |
-| --- | --- | --- | --- |
-| Minecraft with shaders, Tint | 18.4 ms | 24.1 ms | 18.6 ms |
-| Rainbow Six Siege, Glass | 6.3 ms | 7.0 ms | 6.2 ms |
-
-These are medians. In Siege, the slowest 1% of frames went from 8 ms to 16 ms with live blur, and back to 8 ms in Competitive mode.
-
-## Hotkeys
+These are the default hotkeys. You can change all of them.
 
 | Action | Default |
 | --- | --- |
@@ -55,22 +42,36 @@ These are medians. In Siege, the slowest 1% of frames went from 8 ms to 16 ms wi
 | Volume down | `Alt+-` |
 | Seek, shuffle, repeat | Off |
 
-You can change all of them in the settings.
+## Does it slow down my game?
 
-## Install
+A little, if it's moving or blurring on top of the game. Windows can then show the game's frames a few milliseconds late. If you play something where that matters, turn on Competitive mode in the settings or the right-click menu. Tacet then stops moving and drops the blur whenever a game fills the screen.
 
-1. Download `TacetSetup` from the [latest release](https://github.com/acityte/tacet/releases/latest).
-2. Open it. It installs only for you and needs no administrator.
+I measured how long a frame takes to reach the screen with PresentMon, on my laptop (RTX 4070, Windows 11). These are medians:
 
-Tacet isn't signed yet, so Windows may say it "protected your PC". Click **More info**, then **Run anyway**. If Smart App Control is on, it can block Tacet without that choice. Each release lists a SHA-256 hash, so you can check your download.
+| | Tacet hidden | Shown | Shown in Competitive mode |
+| --- | --- | --- | --- |
+| Minecraft with shaders, Tint | 18.4 ms | 24.1 ms | 18.6 ms |
+| Rainbow Six Siege, Glass | 6.3 ms | 7.0 ms | 6.2 ms |
 
-You need 64-bit Windows and the Spotify desktop app. Tacet is developed and tested on Windows 11. The installer also runs on Windows 10 (1809 or newer), but nobody has tested Tacet there yet.
+The Siege median hides the worst of it. With live blur, the slowest 1% of frames went from 8 ms to 16 ms. Competitive mode brought that back to 8 ms.
 
-To remove it, uninstall Tacet in the Windows settings. Your own settings stay in `%APPDATA%\Tacet`; delete that folder too if you don't need them.
+## Things to know
 
-### Build it yourself
+Run your game in borderless or windowed mode. Tacet can't draw over exclusive fullscreen.
 
-Install [Rust](https://rustup.rs) with the Visual Studio C++ build tools, and run:
+Tacet is a normal window that stays on top. It doesn't inject anything into your game or read its data. Every anti-cheat has its own rules though, so check them if you're worried.
+
+The Glass style needs transparency effects turned on in Windows. Without them you get plain dark glass with no blur.
+
+It won't update itself, so check the release page now and then.
+
+Your settings are in `%APPDATA%\Tacet\settings.txt`. There's also a `log.txt` that notes when Tacet started and why it closed, and it stays on your PC. Uninstalling leaves that folder behind, so delete it too if you want everything gone.
+
+This is still early and you'll probably run into something broken. If you do, [open an issue](https://github.com/acityte/tacet/issues).
+
+## Building it yourself
+
+You need [Rust](https://rustup.rs) and the Visual Studio C++ build tools.
 
 ```
 git clone https://github.com/acityte/tacet
@@ -78,20 +79,10 @@ cd tacet
 cargo build --release
 ```
 
-Then open `target\release\tacet.exe`. To make the installer, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and run `installer\build.ps1` in PowerShell 7.
-
-## Good to know
-
-- **Use borderless or windowed mode.** Tacet can't show over a game in exclusive fullscreen.
-- **It stays out of your game.** Tacet is a normal window on top. It doesn't inject code or read game data. Anti-cheat rules differ per game, so check them if you're unsure.
-- **Glass needs transparency effects** turned on in Windows for its blur. Without them, it draws a clear dark glass.
-- **It stays offline.** Tacet never connects to the internet, and it doesn't update itself. New versions are on the release page.
-- Settings are saved in `%APPDATA%\Tacet\settings.txt`. `log.txt` next to it says when Tacet started and why it closed. It never leaves your PC.
-
-Tacet is still in development, so expect rough edges.
+That gives you `target\release\tacet.exe`. If you want the installer too, get [Inno Setup 6](https://jrsoftware.org/isinfo.php) and run `installer\build.ps1` in PowerShell 7.
 
 ## License
 
-[MIT](LICENSE). The fonts in `fonts/` have their own license, the [SIL Open Font License](fonts/licenses).
+[MIT](LICENSE). The fonts in `fonts/` are under the [SIL Open Font License](fonts/licenses).
 
-Tacet is not made or endorsed by Spotify. Spotify is a trademark of Spotify AB. The song and cover in the pictures are made up.
+Tacet isn't made or endorsed by Spotify, and Spotify is a trademark of Spotify AB. I made up the song and cover in the pictures.
