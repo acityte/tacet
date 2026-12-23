@@ -5,9 +5,11 @@
 
 Tacet is a lightweight Spotify overlay for Windows. It stays on top of borderless and windowed games, so you can control your music without switching windows.
 
-![The eight styles of Tacet: Tint, Glass, Split, Bare, Receiver, Terminal, Record and Pixel](docs/styles.png)
+![Tacet appears, grows when the mouse is over it, skips to the next song, then shrinks and fades out](docs/demo.gif)
 
-The overlay appears for a few seconds when a new song starts, then fades out. Press `Alt+P` to open it with the full controls.
+The overlay appears for a few seconds when a new song starts, then fades out. Press `Alt+P` to open it with the full controls. The animation shows the optional **Grow on hover** and **Shrink on leave** settings turned on.
+
+![The eight styles of Tacet: Tint, Glass, Split, Bare, Receiver, Terminal, Record and Pixel](docs/styles.png)
 
 ## Features
 
@@ -99,4 +101,4 @@ Tacet is in early development. Please report problems in the [issue tracker](htt
 
 Tacet is released under the [MIT License](LICENSE). The fonts in `fonts/` are licensed under the [SIL Open Font License](fonts/licenses).
 
-Tacet is not affiliated with or endorsed by Spotify. Spotify is a trademark of Spotify AB. The song and album cover shown in the screenshots are fictional.
+Tacet is not affiliated with or endorsed by Spotify. Spotify is a trademark of Spotify AB. The song and album cover in the screenshots are fictional. The covers in the animation are details of [Under the Wave off Kanagawa](https://www.artic.edu/artworks/24645) by Katsushika Hokusai and [Stacks of Wheat (End of Summer)](https://www.artic.edu/artworks/64818) by Claude Monet, both in the public domain.
